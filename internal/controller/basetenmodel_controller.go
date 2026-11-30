@@ -671,7 +671,7 @@ func (r *BasetenModelReconciler) reconcileDeletion(ctx context.Context, model *m
 
 	// Guardrails: refuse to delete a model with any environment still serving.
 	if policy == modelsv1alpha1.DeletionPolicyDeleteWithGuardrails {
-		blockers, err := r.checkDeleteGuardrails(ctx, modelID)
+		blockers, envs, err := r.checkDeleteGuardrails(ctx, modelID)
 		if err != nil {
 			logger.Error(err, "Failed to evaluate delete guardrails", "modelID", modelID)
 			msg := fmt.Sprintf("deletion blocked: failed to list environments for model %s: %v", modelID, err)
@@ -686,6 +686,7 @@ func (r *BasetenModelReconciler) reconcileDeletion(ctx context.Context, model *m
 			return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 		}
 		if len(blockers) > 0 {
+			r.pushOwnFloorWhileDeleteBlocked(ctx, model, modelID, envs)
 			msg := fmt.Sprintf("deletion blocked: %s must be scaled to min_replicas: 0 and idle before model can be deleted", strings.Join(blockers, ", "))
 			if model.Status.DeploymentStatus != statusDeleteBlocked {
 				r.Recorder.Eventf(model, corev1.EventTypeWarning, EventModelDeleteBlocked, "%s", msg)
@@ -733,19 +734,20 @@ func (r *BasetenModelReconciler) reconcileDeletion(ctx context.Context, model *m
 // deployments has ActiveReplicaCount > 0, or an enabled autoscaling schedule
 // sets MinReplica above 0 (window not checked; adds ", schedule S min=K").
 // Undecodable schedules also block (fail safe; adds ", schedules unreadable").
-// Returns an empty slice when the model is safe to delete.
+// Returns an empty slice when the model is safe to delete, plus the listed
+// environments.
 //
 // A 404 on ListEnvironments means the upstream model is already gone (e.g.,
 // deleted out-of-band). Treat as "no envs blocking" so the deletion path can
 // fall through to DeleteModel, which handles 404 idempotently. All other
 // errors (5xx, network failures, etc.) are surfaced and block deletion.
-func (r *BasetenModelReconciler) checkDeleteGuardrails(ctx context.Context, modelID string) ([]string, error) {
+func (r *BasetenModelReconciler) checkDeleteGuardrails(ctx context.Context, modelID string) ([]string, []baseten.Environment, error) {
 	envs, err := r.BasetenClient.ListEnvironments(ctx, modelID)
 	if err != nil {
 		if baseten.IsNotFoundError(err) {
-			return nil, nil
+			return nil, nil, nil
 		}
-		return nil, err
+		return nil, nil, err
 	}
 	var blockers []string
 	for _, env := range envs {
@@ -776,7 +778,34 @@ func (r *BasetenModelReconciler) checkDeleteGuardrails(ctx context.Context, mode
 		}
 	}
 	sort.Strings(blockers)
-	return blockers, nil
+	return blockers, envs, nil
+}
+
+func (r *BasetenModelReconciler) pushOwnFloorWhileDeleteBlocked(ctx context.Context, model *modelsv1alpha1.BasetenModel, modelID string, envs []baseten.Environment) {
+	floor := loweredFloorForOwnEnv(model, envs)
+	if floor == nil {
+		return
+	}
+	envName := model.Spec.Environment.Name
+	if err := r.BasetenClient.UpdateEnvironmentSettings(ctx, modelID, envName, &modelsv1alpha1.AutoscalingConfig{MinReplicas: floor}, nil); err != nil {
+		log.FromContext(ctx).Error(err, "Failed to push the spec floor while deletion is blocked", "environment", envName)
+		r.Recorder.Eventf(model, corev1.EventTypeWarning, EventAutoscalingUpdateFailed, "Failed to update autoscaling for %s: %v", envName, err)
+		return
+	}
+	r.Recorder.Eventf(model, corev1.EventTypeNormal, EventAutoscalingUpdated, "updating autoscaling: min_replica -> %d while deletion is blocked", *floor)
+}
+
+func loweredFloorForOwnEnv(model *modelsv1alpha1.BasetenModel, envs []baseten.Environment) *int32 {
+	want := model.Spec.Environment.Autoscaling
+	if want == nil || want.MinReplicas == nil {
+		return nil
+	}
+	for _, env := range envs {
+		if env.Name == model.Spec.Environment.Name && env.AutoscalingSettings != nil && env.AutoscalingSettings.MinReplica > *want.MinReplicas {
+			return want.MinReplicas
+		}
+	}
+	return nil
 }
 
 // releaseFinalizer removes the operator's finalizer and persists the change.
