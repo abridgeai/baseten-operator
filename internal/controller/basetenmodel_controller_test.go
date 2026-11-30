@@ -4808,6 +4808,104 @@ var _ = Describe("BasetenModel Controller", func() {
 					"the idle env this CR tracks must not appear in blockers")
 			})
 
+			It("with deletionPolicy DeleteWithGuardrails pushes the spec floor to its own env while blocked, then deletes", func() {
+				name := "deletion-guardrails-push-own-floor"
+				model := newTestModel(name)
+				model.Spec.Environment.Autoscaling.MinReplicas = ptr(int32(0))
+				model.Spec.DeletionPolicy = modelsv1alpha1.DeletionPolicyDeleteWithGuardrails
+				defer cleanupModel(name)
+
+				mockModelFound()
+				mockEnvWithSettings(
+					&baseten.Deployment{Name: testSourceDep + ".123", Status: baseten.DeploymentStatusActive, ActiveReplicaCount: 0},
+					nil,
+				)
+				upstreamMin := int32(1)
+				mockClient.ListEnvironmentsFunc = func(ctx context.Context, modelID string) ([]baseten.Environment, error) {
+					return []baseten.Environment{{
+						Name:                testEnvName,
+						CurrentDeployment:   &baseten.Deployment{Name: "depl-dev", ActiveReplicaCount: 0},
+						AutoscalingSettings: &baseten.AutoscalingSettings{MinReplica: upstreamMin, MaxReplica: 5},
+					}}, nil
+				}
+				mockClient.UpdateEnvironmentSettingsFunc = func(ctx context.Context, modelID, envName string, a *modelsv1alpha1.AutoscalingConfig, p *modelsv1alpha1.PromotionSettingsConfig) error {
+					return nil
+				}
+				deleteCalls := 0
+				mockClient.DeleteModelFunc = func(ctx context.Context, modelID string) error {
+					deleteCalls++
+					return nil
+				}
+
+				_, err := reconcileModel(model)
+				Expect(err).NotTo(HaveOccurred())
+				_, err = reconcileByName(name)
+				Expect(err).NotTo(HaveOccurred())
+
+				var pushed []string
+				mockClient.UpdateEnvironmentSettingsFunc = func(ctx context.Context, modelID, envName string, a *modelsv1alpha1.AutoscalingConfig, p *modelsv1alpha1.PromotionSettingsConfig) error {
+					Expect(p).To(BeNil())
+					Expect(a).To(Equal(&modelsv1alpha1.AutoscalingConfig{MinReplicas: ptr(int32(0))}))
+					pushed = append(pushed, envName)
+					upstreamMin = *a.MinReplicas
+					return nil
+				}
+
+				toDelete := &modelsv1alpha1.BasetenModel{}
+				Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: "default"}, toDelete)).To(Succeed())
+				Expect(k8sClient.Delete(ctx, toDelete)).To(Succeed())
+
+				reconcileUntilGone(name)
+				Expect(pushed).To(Equal([]string{testEnvName}))
+				Expect(deleteCalls).To(Equal(1))
+			})
+
+			It("with deletionPolicy DeleteWithGuardrails never raises its own env's floor while blocked", func() {
+				name := "deletion-guardrails-no-raise"
+				model := newTestModel(name)
+				model.Spec.Environment.Autoscaling.MinReplicas = ptr(int32(1))
+				model.Spec.DeletionPolicy = modelsv1alpha1.DeletionPolicyDeleteWithGuardrails
+				defer cleanupModel(name)
+
+				mockModelFound()
+				mockEnvWithSettings(
+					&baseten.Deployment{Name: testSourceDep + ".123", Status: baseten.DeploymentStatusActive, ActiveReplicaCount: 1},
+					nil,
+				)
+				mockClient.ListEnvironmentsFunc = func(ctx context.Context, modelID string) ([]baseten.Environment, error) {
+					return []baseten.Environment{{
+						Name:                testEnvName,
+						CurrentDeployment:   &baseten.Deployment{Name: "depl-dev", ActiveReplicaCount: 1},
+						AutoscalingSettings: &baseten.AutoscalingSettings{MinReplica: 0, MaxReplica: 5},
+					}}, nil
+				}
+				mockClient.UpdateEnvironmentSettingsFunc = func(ctx context.Context, modelID, envName string, a *modelsv1alpha1.AutoscalingConfig, p *modelsv1alpha1.PromotionSettingsConfig) error {
+					return nil
+				}
+				mockClient.DeleteModelFunc = func(ctx context.Context, modelID string) error {
+					Fail("DeleteModel must not run while the env serves")
+					return nil
+				}
+
+				_, err := reconcileModel(model)
+				Expect(err).NotTo(HaveOccurred())
+				_, err = reconcileByName(name)
+				Expect(err).NotTo(HaveOccurred())
+
+				mockClient.UpdateEnvironmentSettingsFunc = func(ctx context.Context, modelID, envName string, a *modelsv1alpha1.AutoscalingConfig, p *modelsv1alpha1.PromotionSettingsConfig) error {
+					Fail("a terminating CR must not raise its env's floor")
+					return nil
+				}
+
+				toDelete := &modelsv1alpha1.BasetenModel{}
+				Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: "default"}, toDelete)).To(Succeed())
+				Expect(k8sClient.Delete(ctx, toDelete)).To(Succeed())
+
+				_, err = reconcileByName(name)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(getModelStatus(name).DeploymentStatus).To(Equal(statusDeleteBlocked))
+			})
+
 			It("with deletionPolicy DeleteWithGuardrails emits ModelDeleteBlocked only once across repeated reconciles", func() {
 				name := "deletion-guardrails-event-once"
 				model := newTestModel(name)
