@@ -950,6 +950,24 @@ func TestCreateEnvironment(t *testing.T) {
 	})
 }
 
+func TestIsRollingDeployInProgressError(t *testing.T) {
+	const rolling = `{"code":"VALIDATION_ERROR","message":"Autoscaling settings cannot be updated while there is a rolling deploy in progress"}`
+	cases := []struct {
+		err  error
+		want bool
+	}{
+		{fmt.Errorf("wrapped: %w", &APIError{StatusCode: http.StatusBadRequest, Message: rolling}), true},
+		{&APIError{StatusCode: http.StatusBadRequest, Message: "max_replica too high"}, false},
+		{&APIError{StatusCode: http.StatusInternalServerError, Message: rolling}, false},
+		{errors.New("rolling deploy in progress"), false},
+	}
+	for _, c := range cases {
+		if got := IsRollingDeployInProgressError(c.err); got != c.want {
+			t.Errorf("IsRollingDeployInProgressError(%v) = %v, want %v", c.err, got, c.want)
+		}
+	}
+}
+
 func TestUpdateEnvironmentSettings(t *testing.T) {
 	t.Run("autoscaling only", func(t *testing.T) {
 		var gotBody map[string]interface{}

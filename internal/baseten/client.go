@@ -67,6 +67,14 @@ func IsPermanentClientError(err error) bool {
 	return false
 }
 
+// IsRollingDeployInProgressError reports Baseten's 400 for an autoscaling update sent
+// while a rolling deploy is in progress. Unlike other 400s it clears once the deploy finishes.
+func IsRollingDeployInProgressError(err error) bool {
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusBadRequest &&
+		strings.Contains(strings.ToLower(apiErr.Message), "rolling deploy in progress")
+}
+
 // toAPIError maps a generated-client HTTP failure (*managementapi.ResponseError) to *APIError
 // so IsNotFoundError keeps working; other errors (network, decode) pass through unchanged.
 func toAPIError(err error) error {
