@@ -218,15 +218,11 @@ func (r *BasetenModelReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		}
 
 		su := statusUpdate{
-			deploymentStatus:     env.CurrentDeployment.Status,
+			deploymentStatus:     steadyStateStatus(env.CurrentDeployment.Status, autoscalingWait),
 			message:              steadyStateMessage(env.CurrentDeployment, envName, env.AutoscalingSettings) + autoscalingWait,
 			modelID:              modelID,
 			activeDeploymentName: env.CurrentDeployment.Name,
 			replicaCount:         env.CurrentDeployment.ActiveReplicaCount,
-		}
-		if autoscalingWait != "" {
-			// Not Ready until the held autoscaling update has been sent.
-			su.deploymentStatus = statusPromoting
 		}
 
 		if model.Status.CandidateDeploymentID != "" || model.Status.CandidateDeploymentName != "" {
@@ -1073,6 +1069,14 @@ func autoscalingWaitSuffix(model *modelsv1alpha1.BasetenModel, env *baseten.Envi
 		return ""
 	}
 	return fmt.Sprintf(" | autoscaling update waiting for promotion to finish: %s", strings.Join(changes, ", "))
+}
+
+// steadyStateStatus keeps the model out of Ready until a held autoscaling update has been sent.
+func steadyStateStatus(status, autoscalingWait string) string {
+	if autoscalingWait != "" {
+		return statusPromoting
+	}
+	return status
 }
 
 // handleCandidateFailure handles a candidate deployment in terminal failure state.
