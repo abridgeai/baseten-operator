@@ -1155,14 +1155,11 @@ var _ = Describe("BasetenModel Controller", func() {
 				other := &baseten.Deployment{ID: "other-id", Name: "img-other-wgt-other-p-other.2", Status: baseten.DeploymentStatusDeploying}
 				own := &baseten.Deployment{ID: "own-id", Name: testSourceDep + ".2", Status: baseten.DeploymentStatusDeploying}
 
-				cases := map[string]struct {
-					current, candidate *baseten.Deployment
-					wantStatus         string
-				}{
-					"own-candidate":       {old, own, statusPromoting},
-					"other-candidate":     {old, other, statusPromoting},
-					"current-is-source":   {live, other, baseten.DeploymentStatusActive},
-					"no-current-own-cand": {nil, own, statusPromoting},
+				cases := map[string]struct{ current, candidate *baseten.Deployment }{
+					"own-candidate":       {old, own},
+					"other-candidate":     {old, other},
+					"current-is-source":   {live, other},
+					"no-current-own-cand": {nil, own},
 				}
 				for suffix, c := range cases {
 					name := "step2-drift-held-" + suffix
@@ -1181,7 +1178,8 @@ var _ = Describe("BasetenModel Controller", func() {
 					Expect(err).NotTo(HaveOccurred(), name)
 					Expect(result.RequeueAfter).To(Equal(30*time.Second), name)
 					status := getModelStatus(name)
-					Expect(status.DeploymentStatus).To(Equal(c.wantStatus), name)
+					Expect(status.DeploymentStatus).To(Equal(statusPromoting), name)
+					Expect(getCondition(status.Conditions, "Ready").Status).To(Equal(metav1.ConditionFalse), name)
 					Expect(status.Message).To(ContainSubstring("autoscaling update waiting for promotion to finish: minReplicas 1→0"), name)
 
 					env = &baseten.Environment{Name: testEnvName, CurrentDeployment: live, AutoscalingSettings: drifted}

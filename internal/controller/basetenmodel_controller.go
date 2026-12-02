@@ -224,6 +224,10 @@ func (r *BasetenModelReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			activeDeploymentName: env.CurrentDeployment.Name,
 			replicaCount:         env.CurrentDeployment.ActiveReplicaCount,
 		}
+		if autoscalingWait != "" {
+			// Not Ready until the held autoscaling update has been sent.
+			su.deploymentStatus = statusPromoting
+		}
 
 		if model.Status.CandidateDeploymentID != "" || model.Status.CandidateDeploymentName != "" {
 			logger.Info("Promotion complete, clearing candidate fields")
