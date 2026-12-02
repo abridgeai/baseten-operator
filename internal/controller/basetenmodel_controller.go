@@ -180,6 +180,7 @@ func (r *BasetenModelReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 
 	logger.Info("Environment reconciled", "environment", envName)
+	autoscalingWait := autoscalingWaitSuffix(model, env)
 
 	if currentServesSource(model, env, sourceDeploymentName) {
 		logger.V(1).Info("Current deployment matches source prefix",
@@ -217,8 +218,8 @@ func (r *BasetenModelReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		}
 
 		su := statusUpdate{
-			deploymentStatus:     env.CurrentDeployment.Status,
-			message:              steadyStateMessage(env.CurrentDeployment, envName, env.AutoscalingSettings),
+			deploymentStatus:     steadyStateStatus(env.CurrentDeployment.Status, autoscalingWait),
+			message:              steadyStateMessage(env.CurrentDeployment, envName, env.AutoscalingSettings) + autoscalingWait,
 			modelID:              modelID,
 			activeDeploymentName: env.CurrentDeployment.Name,
 			replicaCount:         env.CurrentDeployment.ActiveReplicaCount,
@@ -241,6 +242,9 @@ func (r *BasetenModelReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		}
 
 		r.resetWait(model)
+		if autoscalingWait != "" {
+			return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+		}
 		return ctrl.Result{RequeueAfter: 5 * time.Minute}, nil
 	}
 
@@ -251,7 +255,7 @@ func (r *BasetenModelReconciler) Reconcile(ctx context.Context, req ctrl.Request
 
 		su := statusUpdate{
 			deploymentStatus:        statusPromoting,
-			message:                 promotionMessage(env.CurrentDeployment, env.CandidateDeployment),
+			message:                 promotionMessage(env.CurrentDeployment, env.CandidateDeployment) + autoscalingWait,
 			modelID:                 modelID,
 			candidateDeploymentName: env.CandidateDeployment.Name,
 			replicaCount:            env.CandidateDeployment.ActiveReplicaCount,
@@ -383,7 +387,7 @@ func (r *BasetenModelReconciler) checkDoublePromoteGuard(ctx context.Context, mo
 
 	su := statusUpdate{
 		deploymentStatus:        statusPromoting,
-		message:                 msg,
+		message:                 msg + autoscalingWaitSuffix(model, env),
 		modelID:                 modelID,
 		candidateDeploymentID:   model.Status.CandidateDeploymentID,
 		candidateDeploymentName: candidateName,
@@ -1051,6 +1055,30 @@ func baselineAutoscalingDrift(model *modelsv1alpha1.BasetenModel, env *baseten.E
 	return baseten.HasAutoscalingDrift(model.Spec.Environment.Autoscaling, env.AutoscalingSettings)
 }
 
+// promotionInProgress reports a live candidate in the environment. Baseten rejects autoscaling
+// updates until that promotion finishes.
+func promotionInProgress(env *baseten.Environment) bool {
+	return env.CandidateDeployment != nil && !baseten.IsTerminalFailure(env.CandidateDeployment.Status)
+}
+
+// autoscalingWaitSuffix returns the phrase to append to a status message while baseline
+// autoscaling drift is held back for an in-progress promotion. Returns "" otherwise.
+func autoscalingWaitSuffix(model *modelsv1alpha1.BasetenModel, env *baseten.Environment) string {
+	drift, changes := baselineAutoscalingDrift(model, env)
+	if !drift || !promotionInProgress(env) {
+		return ""
+	}
+	return fmt.Sprintf(" | autoscaling update waiting for promotion to finish: %s", strings.Join(changes, ", "))
+}
+
+// steadyStateStatus keeps the model out of Ready until a held autoscaling update has been sent.
+func steadyStateStatus(status, autoscalingWait string) string {
+	if autoscalingWait != "" {
+		return statusPromoting
+	}
+	return status
+}
+
 // handleCandidateFailure handles a candidate deployment in terminal failure state.
 // For retryable failures (FAILED, DEPLOY_FAILED, BUILD_FAILED), it attempts retry via the Baseten API.
 // For non-retryable failures (BUILD_STOPPED), it reports the error directly.
@@ -1659,6 +1687,13 @@ func (r *BasetenModelReconciler) reconcileEnvironment(ctx context.Context, model
 	promotionDrift, promotionChanges := baseten.HasPromotionSettingsDrift(model.Spec.Environment.PromotionSettings, env.PromotionSettings)
 	scheduleDrift, scheduleChanges := baseten.HasScheduleDrift(model.Spec.Environment.AutoscalingSchedule, env.AutoscalingSchedules)
 
+	if autoscalingDrift && promotionInProgress(env) {
+		logger.Info("Promotion in progress, holding autoscaling update until it finishes",
+			"environment", envName,
+			"changes", autoscalingChanges)
+		autoscalingDrift, autoscalingChanges = false, nil
+	}
+
 	if autoscalingDrift || promotionDrift || scheduleDrift {
 		allChanges := append(autoscalingChanges, promotionChanges...)
 		allChanges = append(allChanges, scheduleChanges...)
@@ -1689,6 +1724,19 @@ func (r *BasetenModelReconciler) reconcileEnvironment(ctx context.Context, model
 				}
 				if promotionDrift {
 					r.Recorder.Eventf(model, corev1.EventTypeWarning, EventPromotionSettingsUpdateFailed, "Failed to update promotion settings for %s: %v", envName, err)
+				}
+				if baseten.IsRollingDeployInProgressError(err) {
+					if env.CandidateDeployment != nil {
+						// Only a failed candidate gets this far, and it still needs the retry handling in Reconcile.
+						return env, nil, nil
+					}
+					r.logUpdateStatus(ctx, model, statusUpdate{
+						deploymentStatus: statusPromoting,
+						message:          fmt.Sprintf("%sautoscaling update for %s waiting for the rolling deploy to finish: %v", activeMsg, envName, err),
+						modelID:          modelID,
+					})
+					result := ctrl.Result{RequeueAfter: 30 * time.Second}
+					return nil, &result, nil
 				}
 				if baseten.IsPermanentClientError(err) {
 					r.logUpdateStatus(ctx, model, statusUpdate{

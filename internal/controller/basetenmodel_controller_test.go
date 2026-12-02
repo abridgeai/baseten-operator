@@ -1148,6 +1148,108 @@ var _ = Describe("BasetenModel Controller", func() {
 				}
 			})
 
+			It("should hold autoscaling drift while a promotion is in progress and patch it once done", func() {
+				drifted := &baseten.AutoscalingSettings{MinReplica: 1, MaxReplica: 5, ConcurrencyTarget: 10} // drift: spec says 0
+				live := &baseten.Deployment{ID: "live-id", Name: testSourceDep + ".1", Status: baseten.DeploymentStatusActive}
+				old := &baseten.Deployment{ID: "old-id", Name: "img-old-wgt-old-p-old.1", Status: baseten.DeploymentStatusActive}
+				other := &baseten.Deployment{ID: "other-id", Name: "img-other-wgt-other-p-other.2", Status: baseten.DeploymentStatusDeploying}
+				own := &baseten.Deployment{ID: "own-id", Name: testSourceDep + ".2", Status: baseten.DeploymentStatusDeploying}
+
+				cases := map[string]struct{ current, candidate *baseten.Deployment }{
+					"own-candidate":       {old, own},
+					"other-candidate":     {old, other},
+					"current-is-source":   {live, other},
+					"no-current-own-cand": {nil, own},
+				}
+				for suffix, c := range cases {
+					name := "step2-drift-held-" + suffix
+					model := newTestModel(name)
+					mockModelFound()
+					env := &baseten.Environment{Name: testEnvName, CurrentDeployment: c.current, CandidateDeployment: c.candidate, AutoscalingSettings: drifted}
+					mockClient.GetEnvironmentFunc = func(ctx context.Context, modelID, envName string) (*baseten.Environment, error) {
+						return env, nil
+					}
+					mockClient.UpdateEnvironmentSettingsFunc = func(ctx context.Context, modelID, envName string, a *modelsv1alpha1.AutoscalingConfig, p *modelsv1alpha1.PromotionSettingsConfig) error {
+						Fail("UpdateEnvironmentSettings must not be called during a promotion: " + name)
+						return nil
+					}
+
+					result, err := reconcileModel(model)
+					Expect(err).NotTo(HaveOccurred(), name)
+					Expect(result.RequeueAfter).To(Equal(30*time.Second), name)
+					status := getModelStatus(name)
+					Expect(status.DeploymentStatus).To(Equal(statusPromoting), name)
+					Expect(getCondition(status.Conditions, "Ready").Status).To(Equal(metav1.ConditionFalse), name)
+					Expect(status.Message).To(ContainSubstring("autoscaling update waiting for promotion to finish: minReplicas 1→0"), name)
+
+					env = &baseten.Environment{Name: testEnvName, CurrentDeployment: live, AutoscalingSettings: drifted}
+					var sent *modelsv1alpha1.AutoscalingConfig
+					mockClient.UpdateEnvironmentSettingsFunc = func(ctx context.Context, modelID, envName string, a *modelsv1alpha1.AutoscalingConfig, p *modelsv1alpha1.PromotionSettingsConfig) error {
+						sent = a
+						return nil
+					}
+
+					result, err = reconcileByName(name)
+					Expect(err).NotTo(HaveOccurred(), name)
+					Expect(result.RequeueAfter).To(Equal(10*time.Second), name)
+					Expect(sent).To(Equal(model.Spec.Environment.Autoscaling), name)
+					Expect(getModelStatus(name).Message).NotTo(ContainSubstring("waiting for promotion"), name)
+					cleanupModel(name)
+				}
+			})
+
+			It("should requeue, not fail, when Baseten rejects an autoscaling update for a rolling deploy", func() {
+				name := "step2-update-rolling-deploy"
+				model := newTestModel(name)
+				defer cleanupModel(name)
+
+				mockModelFound()
+				mockClient.GetEnvironmentFunc = func(ctx context.Context, modelID, envName string) (*baseten.Environment, error) {
+					return &baseten.Environment{
+						Name:                testEnvName,
+						CurrentDeployment:   &baseten.Deployment{Name: testSourceDep + ".1", Status: baseten.DeploymentStatusActive},
+						AutoscalingSettings: &baseten.AutoscalingSettings{MinReplica: 1, MaxReplica: 5, ConcurrencyTarget: 10}, // drift: spec says 0
+					}, nil
+				}
+				mockClient.UpdateEnvironmentSettingsFunc = func(ctx context.Context, modelID, envName string, a *modelsv1alpha1.AutoscalingConfig, p *modelsv1alpha1.PromotionSettingsConfig) error {
+					return &baseten.APIError{StatusCode: 400, Message: "Autoscaling settings cannot be updated while there is a rolling deploy in progress"}
+				}
+
+				result, err := reconcileModel(model)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(result.RequeueAfter).To(Equal(30 * time.Second))
+
+				status := getModelStatus(name)
+				Expect(status.DeploymentStatus).To(Equal(statusPromoting))
+				Expect(status.Message).To(ContainSubstring("waiting for the rolling deploy to finish"))
+				Expect(status.Message).NotTo(ContainSubstring("fix the spec"))
+				Expect(getCondition(status.Conditions, "Progressing").Status).To(Equal(metav1.ConditionTrue))
+			})
+
+			It("should still handle a failed candidate when Baseten rejects the autoscaling update for a rolling deploy", func() {
+				name := "step2-update-rolling-deploy-failed-candidate"
+				model := newTestModel(name)
+				defer cleanupModel(name)
+
+				mockModelFound()
+				mockClient.GetEnvironmentFunc = func(ctx context.Context, modelID, envName string) (*baseten.Environment, error) {
+					return &baseten.Environment{
+						Name:                testEnvName,
+						CandidateDeployment: &baseten.Deployment{Name: testSourceDep + ".2", Status: baseten.DeploymentStatusBuildStopped},
+						AutoscalingSettings: &baseten.AutoscalingSettings{MinReplica: 1, MaxReplica: 5, ConcurrencyTarget: 10}, // drift: spec says 0
+					}, nil
+				}
+				mockClient.UpdateEnvironmentSettingsFunc = func(ctx context.Context, modelID, envName string, a *modelsv1alpha1.AutoscalingConfig, p *modelsv1alpha1.PromotionSettingsConfig) error {
+					return &baseten.APIError{StatusCode: 400, Message: "Autoscaling settings cannot be updated while there is a rolling deploy in progress"}
+				}
+
+				_, err := reconcileModel(model)
+				Expect(err).To(MatchError(ContainSubstring("failed with status BUILD_STOPPED")))
+				isTerminal, _ := MatchError(reconcile.TerminalError(nil)).Match(err)
+				Expect(isTerminal).To(BeFalse())
+				Expect(getModelStatus(name).DeploymentStatus).To(Equal(baseten.DeploymentStatusBuildStopped))
+			})
+
 			It("should detect and reconcile promotion settings drift", func() {
 				name := "step2-promo-drift"
 				model := newTestModel(name)
