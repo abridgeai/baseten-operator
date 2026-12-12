@@ -29,31 +29,41 @@ const wifPlaceholderKey = "workload-identity"
 
 // Pusher wraps the truss-go SDK for pushing deployments to Baseten.
 type Pusher struct {
-	apiKey string
-	auth   *auth.Auth
+	apiKey    string
+	auth      *auth.Auth
+	remoteURL string
 }
 
 var _ PusherInterface = (*Pusher)(nil)
 
 // NewPusher creates a Pusher that authenticates with the given Baseten auth.
 func NewPusher(a *auth.Auth) *Pusher {
-	return &Pusher{apiKey: a.APIKey, auth: a}
+	return &Pusher{apiKey: a.APIKey, auth: a, remoteURL: truss.DefaultBaseURL}
 }
 
-func (p *Pusher) clientOptions() []truss.ClientOption {
+func (p *Pusher) clientOptions() ([]truss.ClientOption, error) {
 	if p.auth.WorkloadIdentity() {
+		rt, err := p.auth.Transport(http.DefaultTransport, p.remoteURL)
+		if err != nil {
+			return nil, err
+		}
 		return []truss.ClientOption{
 			truss.WithAPIKey(wifPlaceholderKey),
-			truss.WithHTTPClient(&http.Client{Timeout: truss.DefaultTimeout, Transport: p.auth.Transport(http.DefaultTransport)}),
-		}
+			truss.WithBaseURL(p.remoteURL),
+			truss.WithHTTPClient(&http.Client{Timeout: truss.DefaultTimeout, Transport: rt}),
+		}, nil
 	}
-	return []truss.ClientOption{truss.WithAPIKey(p.apiKey)}
+	return []truss.ClientOption{truss.WithAPIKey(p.apiKey)}, nil
 }
 
 // Push creates a deployment by pushing a truss directory to Baseten.
 // The truss directory must contain a config.yaml and optionally a data/ directory.
 func (p *Pusher) Push(ctx context.Context, trussDir, modelName, team, deploymentName, environment string) (*PushResult, error) {
-	client := truss.NewClient(p.clientOptions()...)
+	opts, err := p.clientOptions()
+	if err != nil {
+		return nil, err
+	}
+	client := truss.NewClient(opts...)
 
 	result, err := client.Push(ctx, trussDir, modelName, pushOptions(deploymentName, team, environment)...)
 	if err != nil {

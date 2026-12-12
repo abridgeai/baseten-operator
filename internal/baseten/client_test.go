@@ -309,15 +309,8 @@ func TestNewClient(t *testing.T) {
 		}
 	})
 
-	t.Run("workload identity sends bearer and no api key header", func(t *testing.T) {
-		var gotAuth string
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			gotAuth = r.Header.Get("Authorization")
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"models":[]}`))
-		}))
-		defer srv.Close()
-		t.Setenv("BASETEN_API_BASE_URL", srv.URL)
+	t.Run("workload identity sets no static authorization header", func(t *testing.T) {
+		t.Setenv("BASETEN_API_BASE_URL", "")
 		client, err := NewClient(&auth.Auth{Credentials: staticCreds("wif-token")})
 		if err != nil {
 			t.Fatalf("NewClient() error = %v", err)
@@ -325,9 +318,12 @@ func TestNewClient(t *testing.T) {
 		if got := client.api.Headers.Get("Authorization"); got != "" {
 			t.Errorf("static Authorization header = %q, want empty", got)
 		}
-		_, _ = client.FindModelIDByName(context.Background(), "m", "")
-		if gotAuth != "Bearer wif-token" {
-			t.Errorf("Authorization = %q, want %q", gotAuth, "Bearer wif-token")
+	})
+
+	t.Run("workload identity rejects a non-https base url", func(t *testing.T) {
+		t.Setenv("BASETEN_API_BASE_URL", "http://example.com")
+		if _, err := NewClient(&auth.Auth{Credentials: staticCreds("wif-token")}); err == nil {
+			t.Error("expected error")
 		}
 	})
 }

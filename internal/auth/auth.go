@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 
 	"github.com/basetenlabs/baseten-go/client"
@@ -60,23 +61,39 @@ func FromEnv() (*Auth, error) {
 // WorkloadIdentity reports whether bearer tokens are used instead of an API key.
 func (a *Auth) WorkloadIdentity() bool { return a.Credentials != nil }
 
-// Transport wraps next so each request carries a fresh bearer token in WIF mode; API key mode returns next.
-func (a *Auth) Transport(next http.RoundTripper) http.RoundTripper {
+// Transport wraps next so requests to the allowed base URLs carry a fresh bearer token in WIF mode; API key mode returns next.
+func (a *Auth) Transport(next http.RoundTripper, baseURLs ...string) (http.RoundTripper, error) {
 	if a.Credentials == nil {
-		return next
+		return next, nil
 	}
 	if next == nil {
 		next = http.DefaultTransport
 	}
-	return &bearerTransport{next: next, creds: a.Credentials}
+	hosts := make(map[string]struct{}, len(baseURLs))
+	for _, raw := range baseURLs {
+		u, err := url.Parse(raw)
+		if err != nil || u.Scheme != "https" || u.Host == "" {
+			return nil, fmt.Errorf("token host %q must be an https URL", raw)
+		}
+		hosts[u.Host] = struct{}{}
+	}
+	return &bearerTransport{next: next, creds: a.Credentials, hosts: hosts}, nil
 }
 
 type bearerTransport struct {
 	next  http.RoundTripper
 	creds client.Credentials
+	hosts map[string]struct{}
 }
 
 func (t *bearerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if _, ok := t.hosts[req.URL.Host]; !ok || req.URL.Scheme != "https" {
+		if req.Header.Get("Authorization") != "" {
+			req = req.Clone(req.Context())
+			req.Header.Del("Authorization")
+		}
+		return t.next.RoundTrip(req)
+	}
 	token, err := t.creds.AccessToken(req.Context(), client.AccessTokenOptions{})
 	if err != nil {
 		if req.Body != nil {

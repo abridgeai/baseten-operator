@@ -73,30 +73,66 @@ func TestPushOptions(t *testing.T) {
 }
 
 func TestPusherAuthHeader(t *testing.T) {
-	tests := []struct {
-		name string
-		auth *auth.Auth
-		want string
-	}{
-		{name: "workload identity", auth: &auth.Auth{Credentials: staticCreds("wif-token")}, want: "Bearer wif-token"},
-		{name: "api key", auth: &auth.Auth{APIKey: "key"}, want: "Api-Key key"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			var got string
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				got = r.Header.Get("Authorization")
-				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write([]byte(`{}`))
-			}))
-			defer srv.Close()
-			opts := append(NewPusher(tt.auth).clientOptions(), truss.WithBaseURL(srv.URL))
-			_, _ = truss.NewClient(opts...).WhoAmI(context.Background())
-			if got != tt.want {
-				t.Errorf("Authorization = %q, want %q", got, tt.want)
-			}
-		})
-	}
+	var got string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+
+	t.Run("workload identity", func(t *testing.T) {
+		orig := http.DefaultTransport
+		http.DefaultTransport = srv.Client().Transport
+		defer func() { http.DefaultTransport = orig }()
+		got = ""
+		p := NewPusher(&auth.Auth{Credentials: staticCreds("wif-token")})
+		p.remoteURL = srv.URL
+		opts, err := p.clientOptions()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = truss.NewClient(opts...).WhoAmI(context.Background())
+		if got != "Bearer wif-token" {
+			t.Errorf("Authorization = %q, want %q", got, "Bearer wif-token")
+		}
+	})
+
+	t.Run("workload identity other host", func(t *testing.T) {
+		orig := http.DefaultTransport
+		http.DefaultTransport = srv.Client().Transport
+		defer func() { http.DefaultTransport = orig }()
+		got = "unset"
+		p := NewPusher(&auth.Auth{Credentials: staticCreds("wif-token")})
+		p.remoteURL = "https://app.baseten.co"
+		opts, err := p.clientOptions()
+		if err != nil {
+			t.Fatal(err)
+		}
+		opts = append(opts, truss.WithBaseURL(srv.URL))
+		_, _ = truss.NewClient(opts...).WhoAmI(context.Background())
+		if got != "" {
+			t.Errorf("Authorization = %q, want empty", got)
+		}
+	})
+
+	t.Run("api key", func(t *testing.T) {
+		p := NewPusher(&auth.Auth{APIKey: "key"})
+		opts, err := p.clientOptions()
+		if err != nil {
+			t.Fatal(err)
+		}
+		plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			got = r.Header.Get("Authorization")
+			_, _ = w.Write([]byte(`{}`))
+		}))
+		defer plain.Close()
+		opts = append(opts, truss.WithBaseURL(plain.URL))
+		_, _ = truss.NewClient(opts...).WhoAmI(context.Background())
+		if got != "Api-Key key" {
+			t.Errorf("Authorization = %q, want %q", got, "Api-Key key")
+		}
+	})
 }
 
 type staticCreds string

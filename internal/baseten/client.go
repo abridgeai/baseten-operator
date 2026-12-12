@@ -125,11 +125,15 @@ func NewClient(a *auth.Auth) (*Client, error) {
 		IdleConnTimeout:     90 * time.Second,
 	}
 
+	rt, err := a.Transport(transport, baseURL)
+	if err != nil {
+		return nil, err
+	}
 	api := &managementapi.Client{
 		BaseURL: baseURL,
 		HTTPClient: &http.Client{
 			Timeout:   defaultTimeout,
-			Transport: a.Transport(transport),
+			Transport: rt,
 		},
 	}
 	if !a.WorkloadIdentity() {

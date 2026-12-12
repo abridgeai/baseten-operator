@@ -70,35 +70,108 @@ func (f fakeCreds) AccessToken(context.Context, client.AccessTokenOptions) (clie
 }
 
 func TestBearerTransport(t *testing.T) {
-	var got string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		got = r.Header.Get("Authorization")
+	var seen []string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = append(seen, r.Header.Get("Authorization"))
+		if r.URL.Path == "/redirect" {
+			http.Redirect(w, r, "https://127.0.0.2:"+r.URL.Port()+"/final", http.StatusFound)
+		}
 	}))
 	defer srv.Close()
+	base := srv.Client().Transport
+	allowed := srv.URL
 
-	t.Run("overrides existing authorization", func(t *testing.T) {
+	newClient := func(t *testing.T, baseURLs ...string) *http.Client {
+		t.Helper()
 		a := &Auth{Credentials: fakeCreds{token: "tok"}}
-		c := &http.Client{Transport: a.Transport(http.DefaultTransport)}
-		req, _ := http.NewRequest(http.MethodPost, srv.URL, nil)
+		rt, err := a.Transport(base, baseURLs...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &http.Client{Transport: rt}
+	}
+
+	t.Run("allowed host gets bearer and overrides existing header", func(t *testing.T) {
+		seen = nil
+		req, _ := http.NewRequest(http.MethodPost, allowed, nil)
 		req.Header.Set("Authorization", "Api-Key placeholder")
-		resp, err := c.Do(req)
+		resp, err := newClient(t, allowed).Do(req)
 		if err != nil {
 			t.Fatal(err)
 		}
 		_ = resp.Body.Close()
-		if got != "Bearer tok" {
-			t.Errorf("Authorization = %q, want %q", got, "Bearer tok")
+		if len(seen) != 1 || seen[0] != "Bearer tok" {
+			t.Errorf("Authorization = %q, want Bearer tok", seen)
 		}
 		if req.Header.Get("Authorization") != "Api-Key placeholder" {
 			t.Error("caller request was mutated")
 		}
 	})
 
+	t.Run("other host gets no authorization", func(t *testing.T) {
+		seen = nil
+		req, _ := http.NewRequest(http.MethodGet, allowed, nil)
+		req.Header.Set("Authorization", "Api-Key placeholder")
+		resp, err := newClient(t, "https://api.baseten.co").Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if len(seen) != 1 || seen[0] != "" {
+			t.Errorf("Authorization = %q, want empty", seen)
+		}
+	})
+
+	t.Run("http url gets no authorization", func(t *testing.T) {
+		var got string
+		plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			got = r.Header.Get("Authorization")
+		}))
+		defer plain.Close()
+		a := &Auth{Credentials: fakeCreds{token: "tok"}}
+		rt, err := a.Transport(http.DefaultTransport, "https://"+plain.Listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := (&http.Client{Transport: rt}).Get(plain.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if got != "" {
+			t.Errorf("Authorization = %q, want empty", got)
+		}
+	})
+
+	t.Run("redirect to another host drops authorization", func(t *testing.T) {
+		seen = nil
+		c := newClient(t, allowed)
+		c.CheckRedirect = func(req *http.Request, via []*http.Request) error { return http.ErrUseLastResponse }
+		resp, err := c.Get(allowed + "/redirect")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		loc, _ := resp.Location()
+		follow, _ := http.NewRequest(http.MethodGet, loc.String(), nil)
+		follow.Header.Set("Authorization", "Bearer leaked")
+		rec := &recordingTransport{}
+		a := &Auth{Credentials: fakeCreds{token: "tok"}}
+		rt, _ := a.Transport(rec, allowed)
+		_, _ = rt.RoundTrip(follow)
+		if rec.got != "" {
+			t.Errorf("redirect hop Authorization = %q, want empty", rec.got)
+		}
+		if len(seen) != 1 || seen[0] != "Bearer tok" {
+			t.Errorf("first hop Authorization = %q, want Bearer tok", seen)
+		}
+	})
+
 	t.Run("token error fails the request", func(t *testing.T) {
 		wantErr := errors.New("exchange refused")
 		a := &Auth{Credentials: fakeCreds{err: wantErr}}
-		c := &http.Client{Transport: a.Transport(http.DefaultTransport)}
-		_, err := c.Get(srv.URL)
+		rt, _ := a.Transport(base, allowed)
+		_, err := (&http.Client{Transport: rt}).Get(allowed)
 		if !errors.Is(err, wantErr) {
 			t.Errorf("error = %v, want %v", err, wantErr)
 		}
@@ -106,8 +179,23 @@ func TestBearerTransport(t *testing.T) {
 
 	t.Run("api key mode passes transport through", func(t *testing.T) {
 		a := &Auth{APIKey: "k"}
-		if a.Transport(http.DefaultTransport) != http.DefaultTransport {
+		rt, _ := a.Transport(http.DefaultTransport)
+		if rt != http.DefaultTransport {
 			t.Error("transport was wrapped in api key mode")
 		}
 	})
+
+	t.Run("non-https base url is rejected", func(t *testing.T) {
+		a := &Auth{Credentials: fakeCreds{token: "tok"}}
+		if _, err := a.Transport(http.DefaultTransport, "http://api.baseten.co"); err == nil {
+			t.Error("expected error")
+		}
+	})
+}
+
+type recordingTransport struct{ got string }
+
+func (r *recordingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	r.got = req.Header.Get("Authorization")
+	return &http.Response{StatusCode: 200, Body: http.NoBody, Request: req}, nil
 }
