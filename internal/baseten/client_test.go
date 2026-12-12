@@ -11,6 +11,8 @@ import (
 	"testing"
 
 	modelsv1alpha1 "github.com/abridgeai/baseten-operator/api/v1alpha1"
+	"github.com/abridgeai/baseten-operator/internal/auth"
+	bclient "github.com/basetenlabs/baseten-go/client"
 	managementapi "github.com/basetenlabs/baseten-go/client/managementapi"
 )
 
@@ -282,10 +284,9 @@ func TestHasAutoscalingDrift(t *testing.T) {
 }
 
 func TestNewClient(t *testing.T) {
-	t.Run("success", func(t *testing.T) {
-		t.Setenv("BASETEN_API_KEY", "test-api-key")
+	t.Run("api key", func(t *testing.T) {
 		t.Setenv("BASETEN_API_BASE_URL", "")
-		client, err := NewClient()
+		client, err := NewClient(&auth.Auth{APIKey: "test-api-key"})
 		if err != nil {
 			t.Fatalf("NewClient() error = %v", err)
 		}
@@ -298,9 +299,8 @@ func TestNewClient(t *testing.T) {
 	})
 
 	t.Run("base url override used verbatim", func(t *testing.T) {
-		t.Setenv("BASETEN_API_KEY", "test-api-key")
 		t.Setenv("BASETEN_API_BASE_URL", "https://example.com")
-		client, err := NewClient()
+		client, err := NewClient(&auth.Auth{APIKey: "test-api-key"})
 		if err != nil {
 			t.Fatalf("NewClient() error = %v", err)
 		}
@@ -309,13 +309,33 @@ func TestNewClient(t *testing.T) {
 		}
 	})
 
-	t.Run("missing env var", func(t *testing.T) {
-		t.Setenv("BASETEN_API_KEY", "")
-		_, err := NewClient()
-		if err == nil {
-			t.Fatal("NewClient() expected error, got nil")
+	t.Run("workload identity sends bearer and no api key header", func(t *testing.T) {
+		var gotAuth string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotAuth = r.Header.Get("Authorization")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"models":[]}`))
+		}))
+		defer srv.Close()
+		t.Setenv("BASETEN_API_BASE_URL", srv.URL)
+		client, err := NewClient(&auth.Auth{Credentials: staticCreds("wif-token")})
+		if err != nil {
+			t.Fatalf("NewClient() error = %v", err)
+		}
+		if got := client.api.Headers.Get("Authorization"); got != "" {
+			t.Errorf("static Authorization header = %q, want empty", got)
+		}
+		_, _ = client.FindModelIDByName(context.Background(), "m", "")
+		if gotAuth != "Bearer wif-token" {
+			t.Errorf("Authorization = %q, want %q", gotAuth, "Bearer wif-token")
 		}
 	})
+}
+
+type staticCreds string
+
+func (s staticCreds) AccessToken(context.Context, bclient.AccessTokenOptions) (bclient.AccessToken, error) {
+	return bclient.AccessToken{Token: string(s)}, nil
 }
 
 func TestToUpdateAutoscalingSettings(t *testing.T) {

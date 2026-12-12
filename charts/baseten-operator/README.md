@@ -75,6 +75,10 @@ helm uninstall baseten-operator --namespace baseten-operator-system
 | `extraArgs` | list | `[]` | Extra args for the controller binary. |
 | `api.secretName` | string | `baseten-operator-api-key` | Secret holding the Baseten API key. |
 | `api.secretKey` | string | `api-key` | Key within the Secret. |
+| `workloadIdentity.enabled` | bool | `false` | Use workload identity federation instead of the API key Secret. |
+| `workloadIdentity.trustRuleId` | string | `""` | Baseten trust rule ID (required when enabled). |
+| `workloadIdentity.audience` | string | `https://api.baseten.co` | Audience of the projected service account token. |
+| `workloadIdentity.expirationSeconds` | int | `3600` | Projected token lifetime (Baseten max 3600). |
 | `podAnnotations` | object | `{}` | Pod annotations (e.g., Datadog autodiscovery). |
 | `podLabels` | object | `{}` | Extra pod labels. |
 | `nodeSelector` | object | `{}` | Node selector. |

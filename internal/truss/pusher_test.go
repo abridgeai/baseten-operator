@@ -1,10 +1,15 @@
 package truss
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strconv"
 	"testing"
 
+	"github.com/abridgeai/baseten-operator/internal/auth"
+	bclient "github.com/basetenlabs/baseten-go/client"
 	truss "github.com/basetenlabs/truss-go"
 )
 
@@ -65,4 +70,37 @@ func TestPushOptions(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPusherAuthHeader(t *testing.T) {
+	tests := []struct {
+		name string
+		auth *auth.Auth
+		want string
+	}{
+		{name: "workload identity", auth: &auth.Auth{Credentials: staticCreds("wif-token")}, want: "Bearer wif-token"},
+		{name: "api key", auth: &auth.Auth{APIKey: "key"}, want: "Api-Key key"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var got string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				got = r.Header.Get("Authorization")
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{}`))
+			}))
+			defer srv.Close()
+			opts := append(NewPusher(tt.auth).clientOptions(), truss.WithBaseURL(srv.URL))
+			_, _ = truss.NewClient(opts...).WhoAmI(context.Background())
+			if got != tt.want {
+				t.Errorf("Authorization = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+type staticCreds string
+
+func (s staticCreds) AccessToken(context.Context, bclient.AccessTokenOptions) (bclient.AccessToken, error) {
+	return bclient.AccessToken{Token: string(s)}, nil
 }

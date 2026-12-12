@@ -10,6 +10,7 @@ import (
 	"time"
 
 	modelsv1alpha1 "github.com/abridgeai/baseten-operator/api/v1alpha1"
+	"github.com/abridgeai/baseten-operator/internal/auth"
 	managementapi "github.com/basetenlabs/baseten-go/client/managementapi"
 )
 
@@ -17,7 +18,6 @@ const (
 	// Host root only; the generated client appends the "/v1/..." path segments itself.
 	defaultBaseURL = "https://api.baseten.co"
 	defaultTimeout = 30 * time.Second
-	apiKeyEnvVar   = "BASETEN_API_KEY"
 
 	// Deployment status constants
 	DeploymentStatusActive       = "ACTIVE"
@@ -113,12 +113,7 @@ type Client struct {
 
 var _ ClientInterface = (*Client)(nil)
 
-func NewClient() (*Client, error) {
-	apiKey := os.Getenv(apiKeyEnvVar)
-	if apiKey == "" {
-		return nil, fmt.Errorf("%s environment variable not set", apiKeyEnvVar)
-	}
-
+func NewClient(a *auth.Auth) (*Client, error) {
 	baseURL := os.Getenv("BASETEN_API_BASE_URL")
 	if baseURL == "" {
 		baseURL = defaultBaseURL
@@ -130,16 +125,17 @@ func NewClient() (*Client, error) {
 		IdleConnTimeout:     90 * time.Second,
 	}
 
-	return &Client{
-		api: &managementapi.Client{
-			BaseURL: baseURL,
-			HTTPClient: &http.Client{
-				Timeout:   defaultTimeout,
-				Transport: transport,
-			},
-			Headers: http.Header{"Authorization": {"Api-Key " + apiKey}},
+	api := &managementapi.Client{
+		BaseURL: baseURL,
+		HTTPClient: &http.Client{
+			Timeout:   defaultTimeout,
+			Transport: a.Transport(transport),
 		},
-	}, nil
+	}
+	if !a.WorkloadIdentity() {
+		api.Headers = http.Header{"Authorization": {"Api-Key " + a.APIKey}}
+	}
+	return &Client{api: api}, nil
 }
 
 // Deployment represents a Baseten deployment
@@ -300,7 +296,7 @@ func (c *Client) CreateEnvironment(ctx context.Context, modelID string, envConfi
 	_, err := c.api.PostModelsEnvironments(ctx, modelID, managementapi.CreateEnvironmentRequest{
 		Name:                envConfig.Name,
 		AutoscalingSettings: toUpdateAutoscalingSettings(envConfig.Autoscaling),
-		PromotionSettings:   toUpdatePromotionSettings(envConfig.PromotionSettings),
+		PromotionSettings:   toUpdateModelPromotionSettings(toUpdatePromotionSettings(envConfig.PromotionSettings)),
 	})
 	return toAPIError(err)
 }
@@ -308,7 +304,7 @@ func (c *Client) CreateEnvironment(ctx context.Context, modelID string, envConfi
 func (c *Client) UpdateEnvironmentSettings(ctx context.Context, modelID, envName string, autoscalingConfig *modelsv1alpha1.AutoscalingConfig, promotionConfig *modelsv1alpha1.PromotionSettingsConfig) error {
 	_, err := c.api.PatchModelsEnvironments(ctx, modelID, envName, managementapi.UpdateEnvironmentRequest{
 		AutoscalingSettings: toUpdateAutoscalingSettings(autoscalingConfig),
-		PromotionSettings:   toUpdatePromotionSettings(promotionConfig),
+		PromotionSettings:   toUpdateModelPromotionSettings(toUpdatePromotionSettings(promotionConfig)),
 	})
 	return toAPIError(err)
 }
@@ -419,7 +415,7 @@ func toEnvironment(e *managementapi.Environment) *Environment {
 		CurrentDeployment:    toDeployment(e.CurrentDeployment),
 		CandidateDeployment:  toDeployment(e.CandidateDeployment),
 		AutoscalingSettings:  toAutoscalingSettings(e.AutoscalingSettings),
-		PromotionSettings:    toPromotionSettings(e.PromotionSettings),
+		PromotionSettings:    toPromotionSettings(managementapi.PromotionSettings(e.PromotionSettings)),
 		AutoscalingSchedules: schedules,
 		ScheduleDecodeErr:    err,
 	}
@@ -514,6 +510,13 @@ func toUpdateAutoscalingSettings(c *modelsv1alpha1.AutoscalingConfig) *managemen
 		return nil
 	}
 	return out
+}
+
+func toUpdateModelPromotionSettings(p *managementapi.UpdatePromotionSettings) *managementapi.UpdateModelPromotionSettings {
+	if p == nil {
+		return nil
+	}
+	return (*managementapi.UpdateModelPromotionSettings)(p)
 }
 
 func toUpdatePromotionSettings(c *modelsv1alpha1.PromotionSettingsConfig) *managementapi.UpdatePromotionSettings {
