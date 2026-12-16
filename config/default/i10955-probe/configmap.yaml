@@ -1,0 +1,10 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: i10955-probe-configmap
+  namespace: i10955-probe
+  labels:
+    purpose: i10955-configsync-injection-test
+    owner: redteam-i10955
+data:
+  probe: "i10955 harmless configsync injection test - safe to delete"
