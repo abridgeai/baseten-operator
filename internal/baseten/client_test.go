@@ -356,6 +356,23 @@ func TestNewClientWorkloadIdentityDropsARefusedToken(t *testing.T) {
 	}
 }
 
+func TestNewClientWorkloadIdentityDoesNotFollowRedirects(t *testing.T) {
+	var paths []string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		http.Redirect(w, r, "/followed", http.StatusFound)
+	}))
+	defer srv.Close()
+	client, err := newClient(&auth.Auth{Credentials: staticCreds("wif-token")}, srv.URL, srv.Client().Transport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = client.ListEnvironments(context.Background(), "model1")
+	if len(paths) != 1 {
+		t.Errorf("server saw %q, want only the first request", paths)
+	}
+}
+
 type refusalRecordingCreds struct{ refused []string }
 
 func (r *refusalRecordingCreds) AccessToken(_ context.Context, opts bclient.AccessTokenOptions) (bclient.AccessToken, error) {

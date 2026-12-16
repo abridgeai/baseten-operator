@@ -140,6 +140,7 @@ func newClient(a *auth.Auth, baseURL string, transport http.RoundTripper) (*Clie
 	if _, err := auth.TokenHost(baseURL); err != nil {
 		return nil, err
 	}
+	httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	mc, err := bclient.NewManagementClient(bclient.ManagementClientOptions{
 		BaseURL:     baseURL,
 		HTTPClient:  httpClient,
