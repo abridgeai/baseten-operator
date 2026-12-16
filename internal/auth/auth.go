@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strings"
+	"sync/atomic"
 
 	"github.com/basetenlabs/baseten-go/client"
 )
@@ -71,19 +73,29 @@ func (a *Auth) Transport(next http.RoundTripper, baseURLs ...string) (http.Round
 	}
 	hosts := make(map[string]struct{}, len(baseURLs))
 	for _, raw := range baseURLs {
-		u, err := url.Parse(raw)
-		if err != nil || u.Scheme != "https" || u.Host == "" {
-			return nil, fmt.Errorf("token host %q must be an https URL", raw)
+		host, err := TokenHost(raw)
+		if err != nil {
+			return nil, err
 		}
-		hosts[u.Host] = struct{}{}
+		hosts[host] = struct{}{}
 	}
 	return &bearerTransport{next: next, creds: a.Credentials, hosts: hosts}, nil
 }
 
+// TokenHost returns the host of raw, which must be an https URL to receive bearer tokens.
+func TokenHost(raw string) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Host == "" {
+		return "", fmt.Errorf("token host %q must be an https URL", raw)
+	}
+	return u.Host, nil
+}
+
 type bearerTransport struct {
-	next  http.RoundTripper
-	creds client.Credentials
-	hosts map[string]struct{}
+	next    http.RoundTripper
+	creds   client.Credentials
+	hosts   map[string]struct{}
+	refused atomic.Pointer[string]
 }
 
 func (t *bearerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -94,7 +106,14 @@ func (t *bearerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 		return t.next.RoundTrip(req)
 	}
-	token, err := t.creds.AccessToken(req.Context(), client.AccessTokenOptions{})
+	var opts client.AccessTokenOptions
+	if refused := t.refused.Swap(nil); refused != nil {
+		opts.RefusedToken = *refused
+	}
+	token, err := t.creds.AccessToken(req.Context(), opts)
+	if err == nil && token.Token == "" {
+		err = errors.New("the credentials returned an empty access token")
+	}
 	if err != nil {
 		if req.Body != nil {
 			_ = req.Body.Close()
@@ -103,5 +122,24 @@ func (t *bearerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	req = req.Clone(req.Context())
 	req.Header.Set("Authorization", "Bearer "+token.Token)
-	return t.next.RoundTrip(req)
+	resp, err := t.next.RoundTrip(req)
+	// The refused request is not resent, since it may have side effects; the next request gets a new token.
+	if err == nil && refusedByBaseten(resp) {
+		t.refused.Store(&token.Token)
+	}
+	return resp, err
+}
+
+func refusedByBaseten(resp *http.Response) bool {
+	if resp.StatusCode != http.StatusUnauthorized {
+		return false
+	}
+	for _, challenge := range resp.Header.Values("WWW-Authenticate") {
+		if strings.HasPrefix(challenge, "Bearer ") &&
+			strings.Contains(challenge, `realm="baseten"`) &&
+			strings.Contains(challenge, `error="invalid_token"`) {
+			return true
+		}
+	}
+	return false
 }

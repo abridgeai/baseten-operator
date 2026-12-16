@@ -3,10 +3,13 @@ package auth
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/basetenlabs/baseten-go/client"
@@ -198,4 +201,71 @@ type recordingTransport struct{ got string }
 func (r *recordingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	r.got = req.Header.Get("Authorization")
 	return &http.Response{StatusCode: 200, Body: http.NoBody, Request: req}, nil
+}
+
+type rotatingCreds struct {
+	mu      sync.Mutex
+	issued  int
+	refused []string
+}
+
+func (r *rotatingCreds) AccessToken(_ context.Context, opts client.AccessTokenOptions) (client.AccessToken, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.issued++
+	r.refused = append(r.refused, opts.RefusedToken)
+	return client.AccessToken{Token: fmt.Sprintf("tok-%d", r.issued)}, nil
+}
+
+func TestBearerTransportRefusedToken(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		challenge   string
+		wantRefused string
+	}{
+		{"baseten refusal", `Bearer realm="baseten", error="invalid_token"`, "tok-1"},
+		{"other realm", `Bearer error="invalid_token"`, ""},
+		{"no challenge", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var hits int
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits++
+				if hits == 1 {
+					if tc.challenge != "" {
+						w.Header().Set("WWW-Authenticate", tc.challenge)
+					}
+					w.WriteHeader(http.StatusUnauthorized)
+				}
+			}))
+			defer srv.Close()
+			creds := &rotatingCreds{}
+			rt, err := (&Auth{Credentials: creds}).Transport(srv.Client().Transport, srv.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := &http.Client{Transport: rt}
+			for range 2 {
+				resp, err := c.Post(srv.URL, "text/plain", strings.NewReader("x"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				_ = resp.Body.Close()
+			}
+			if hits != 2 {
+				t.Errorf("server saw %d requests, want 2 (no resend)", hits)
+			}
+			if got := creds.refused; len(got) != 2 || got[0] != "" || got[1] != tc.wantRefused {
+				t.Errorf("RefusedToken per call = %q, want [\"\" %q]", got, tc.wantRefused)
+			}
+		})
+	}
+}
+
+func TestBearerTransportRejectsEmptyToken(t *testing.T) {
+	rt, _ := (&Auth{Credentials: fakeCreds{}}).Transport(&recordingTransport{}, "https://api.baseten.co")
+	req, _ := http.NewRequest(http.MethodGet, "https://api.baseten.co/v1/models", nil)
+	if _, err := rt.RoundTrip(req); err == nil {
+		t.Error("expected error for an empty access token")
+	}
 }

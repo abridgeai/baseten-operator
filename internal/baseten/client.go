@@ -11,6 +11,7 @@ import (
 
 	modelsv1alpha1 "github.com/abridgeai/baseten-operator/api/v1alpha1"
 	"github.com/abridgeai/baseten-operator/internal/auth"
+	bclient "github.com/basetenlabs/baseten-go/client"
 	managementapi "github.com/basetenlabs/baseten-go/client/managementapi"
 )
 
@@ -124,22 +125,30 @@ func NewClient(a *auth.Auth) (*Client, error) {
 		MaxIdleConnsPerHost: 20,
 		IdleConnTimeout:     90 * time.Second,
 	}
+	return newClient(a, baseURL, transport)
+}
 
-	rt, err := a.Transport(transport, baseURL)
+func newClient(a *auth.Auth, baseURL string, transport http.RoundTripper) (*Client, error) {
+	httpClient := &http.Client{Timeout: defaultTimeout, Transport: transport}
+	if !a.WorkloadIdentity() {
+		return &Client{api: &managementapi.Client{
+			BaseURL:    baseURL,
+			HTTPClient: httpClient,
+			Headers:    http.Header{"Authorization": {"Api-Key " + a.APIKey}},
+		}}, nil
+	}
+	if _, err := auth.TokenHost(baseURL); err != nil {
+		return nil, err
+	}
+	mc, err := bclient.NewManagementClient(bclient.ManagementClientOptions{
+		BaseURL:     baseURL,
+		HTTPClient:  httpClient,
+		Credentials: a.Credentials,
+	})
 	if err != nil {
 		return nil, err
 	}
-	api := &managementapi.Client{
-		BaseURL: baseURL,
-		HTTPClient: &http.Client{
-			Timeout:   defaultTimeout,
-			Transport: rt,
-		},
-	}
-	if !a.WorkloadIdentity() {
-		api.Headers = http.Header{"Authorization": {"Api-Key " + a.APIKey}}
-	}
-	return &Client{api: api}, nil
+	return &Client{api: mc.API()}, nil
 }
 
 // Deployment represents a Baseten deployment

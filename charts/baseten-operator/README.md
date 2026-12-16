@@ -92,6 +92,16 @@ helm uninstall baseten-operator --namespace baseten-operator-system
 | `livenessProbe` | object | `/healthz` on `:8081` | Liveness probe. |
 | `readinessProbe` | object | `/readyz` on `:8081` | Readiness probe. |
 
+## Workload identity
+
+Set `workloadIdentity.enabled=true` and `workloadIdentity.trustRuleId=<id>`. The Baseten trust rule
+must match the subject `system:serviceaccount:<namespace>:<service account>`. The service account is
+`serviceAccount.name`, or `<fullname>-controller-manager` when that is empty.
+
+To roll back, set `workloadIdentity.enabled=false` before you roll the image back. Images without
+workload identity support need the API key Secret and crash-loop without it. Keep the Secret until
+workload identity has run cleanly in every environment.
+
 ## GitOps examples
 
 ### Argo CD

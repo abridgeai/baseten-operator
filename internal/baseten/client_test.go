@@ -328,6 +328,41 @@ func TestNewClient(t *testing.T) {
 	})
 }
 
+func TestNewClientWorkloadIdentityDropsARefusedToken(t *testing.T) {
+	var hits int
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		if hits == 1 {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="baseten", error="invalid_token"`)
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"environments":[]}`))
+	}))
+	defer srv.Close()
+	creds := &refusalRecordingCreds{}
+	client, err := newClient(&auth.Auth{Credentials: creds}, srv.URL, srv.Client().Transport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = client.ListEnvironments(context.Background(), "model1")
+	_, _ = client.ListEnvironments(context.Background(), "model1")
+	if hits != 2 {
+		t.Errorf("server saw %d requests, want 2 (no resend)", hits)
+	}
+	if len(creds.refused) != 2 || creds.refused[0] != "" || creds.refused[1] != "tok-1" {
+		t.Errorf("RefusedToken per call = %q, want [\"\" \"tok-1\"]", creds.refused)
+	}
+}
+
+type refusalRecordingCreds struct{ refused []string }
+
+func (r *refusalRecordingCreds) AccessToken(_ context.Context, opts bclient.AccessTokenOptions) (bclient.AccessToken, error) {
+	r.refused = append(r.refused, opts.RefusedToken)
+	return bclient.AccessToken{Token: fmt.Sprintf("tok-%d", len(r.refused))}, nil
+}
+
 type staticCreds string
 
 func (s staticCreds) AccessToken(context.Context, bclient.AccessTokenOptions) (bclient.AccessToken, error) {
