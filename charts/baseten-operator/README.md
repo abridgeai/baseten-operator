@@ -75,6 +75,10 @@ helm uninstall baseten-operator --namespace baseten-operator-system
 | `extraArgs` | list | `[]` | Extra args for the controller binary. |
 | `api.secretName` | string | `baseten-operator-api-key` | Secret holding the Baseten API key. |
 | `api.secretKey` | string | `api-key` | Key within the Secret. |
+| `workloadIdentity.enabled` | bool | `false` | Use workload identity federation instead of the API key Secret. |
+| `workloadIdentity.trustRuleId` | string | `""` | Baseten trust rule ID (required when enabled). |
+| `workloadIdentity.audience` | string | `https://api.baseten.co` | Audience of the projected service account token. |
+| `workloadIdentity.expirationSeconds` | int | `3600` | Projected token lifetime (Baseten max 3600). |
 | `podAnnotations` | object | `{}` | Pod annotations (e.g., Datadog autodiscovery). |
 | `podLabels` | object | `{}` | Extra pod labels. |
 | `nodeSelector` | object | `{}` | Node selector. |
@@ -87,6 +91,16 @@ helm uninstall baseten-operator --namespace baseten-operator-system
 | `securityContext` | object | drop ALL, read-only root FS | Container-level security context. |
 | `livenessProbe` | object | `/healthz` on `:8081` | Liveness probe. |
 | `readinessProbe` | object | `/readyz` on `:8081` | Readiness probe. |
+
+## Workload identity
+
+Set `workloadIdentity.enabled=true` and `workloadIdentity.trustRuleId=<id>`. The Baseten trust rule
+must match the subject `system:serviceaccount:<namespace>:<service account>`. The service account is
+`serviceAccount.name`, or `<fullname>-controller-manager` when that is empty.
+
+To roll back, set `workloadIdentity.enabled=false` before you roll the image back. Images without
+workload identity support need the API key Secret and crash-loop without it. Keep the Secret until
+workload identity has run cleanly in every environment.
 
 ## GitOps examples
 

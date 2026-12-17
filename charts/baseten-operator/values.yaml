@@ -59,6 +59,17 @@ api:
   secretName: baseten-operator-api-key
   secretKey: api-key
 
+# -- Workload identity federation. When enabled the API key Secret is not used.
+workloadIdentity:
+  # -- Authenticate with a projected service account token exchanged under a Baseten trust rule.
+  enabled: false
+  # -- Baseten trust rule ID (required when enabled).
+  trustRuleId: ""
+  # -- Audience of the projected service account token.
+  audience: https://api.baseten.co
+  # -- Lifetime of the projected token in seconds (Baseten rejects tokens valid for more than 3600).
+  expirationSeconds: 3600
+
 # -- Pod-level annotations (e.g., Datadog autodiscovery).
 podAnnotations: {}
 # -- Pod-level labels (in addition to the selector labels).
