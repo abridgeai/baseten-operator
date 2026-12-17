@@ -4013,9 +4013,9 @@ var _ = Describe("BasetenModel Controller", func() {
 					return "", "", nil // Not found — triggers push
 				}
 
-				pushCalled := false
+				var pushCalled atomic.Bool
 				mockPusher.PushFromConfigFunc = func(ctx context.Context, configYAML, setupScript []byte, modelName, team, deploymentName, environment string) (*truss.PushResult, error) {
-					pushCalled = true
+					pushCalled.Store(true)
 					Expect(modelName).To(Equal(testModelName))
 					Expect(deploymentName).To(HavePrefix("depl-"))
 					return &truss.PushResult{ModelID: testModelID, DeploymentID: "new-dep-id"}, nil
@@ -4031,7 +4031,7 @@ var _ = Describe("BasetenModel Controller", func() {
 				Expect(drainEvents()).To(ContainElement(ContainSubstring(EventTrussPushStarted)))
 
 				// Async push runs in background — give it a moment
-				Eventually(func() bool { return pushCalled }, 2*time.Second, 100*time.Millisecond).Should(BeTrue(), "async push should be called")
+				Eventually(pushCalled.Load, 2*time.Second, 100*time.Millisecond).Should(BeTrue(), "async push should be called")
 			})
 
 			// pushedEnvironment reconciles a fresh trussConfig CR whose deployment does not
@@ -4424,15 +4424,15 @@ var _ = Describe("BasetenModel Controller", func() {
 				}
 				mockEnvWithSettings(nil, nil)
 
-				pushCalled := false
+				var pushCalled atomic.Bool
 				mockPusher.PushFromConfigFunc = func(ctx context.Context, configYAML, setupScript []byte, modelName, team, deploymentName, environment string) (*truss.PushResult, error) {
-					pushCalled = true
+					pushCalled.Store(true)
 					return nil, fmt.Errorf("should not be called")
 				}
 
 				_, err := reconcileModel(model)
 				Expect(err).NotTo(HaveOccurred())
-				Expect(pushCalled).To(BeFalse(), "push should be skipped when deployment exists")
+				Expect(pushCalled.Load()).To(BeFalse(), "push should be skipped when deployment exists")
 
 				status := getModelStatus(name)
 				Expect(status.TrussPushStatus).To(Equal(statusTrussPushDone))
@@ -4497,9 +4497,9 @@ var _ = Describe("BasetenModel Controller", func() {
 				}
 				mockEnvWithSettings(nil, nil)
 
-				var capturedSetupScript []byte
+				var capturedSetupScript atomic.Value
 				mockPusher.PushFromConfigFunc = func(ctx context.Context, configYAML, setupScript []byte, modelName, team, deploymentName, environment string) (*truss.PushResult, error) {
-					capturedSetupScript = setupScript
+					capturedSetupScript.Store(string(setupScript))
 					return &truss.PushResult{ModelID: testModelID, DeploymentID: "new-dep"}, nil
 				}
 
@@ -4508,8 +4508,7 @@ var _ = Describe("BasetenModel Controller", func() {
 				Expect(result.RequeueAfter).To(Equal(10*time.Second), "should requeue to check async push result")
 
 				// Async push runs in background — verify setup script was passed
-				Eventually(func() []byte { return capturedSetupScript }, 2*time.Second, 100*time.Millisecond).ShouldNot(BeEmpty())
-				Expect(string(capturedSetupScript)).To(Equal("#!/bin/bash\necho hello"))
+				Eventually(capturedSetupScript.Load, 2*time.Second, 100*time.Millisecond).Should(Equal("#!/bin/bash\necho hello"))
 
 				Expect(drainEvents()).To(ContainElement(ContainSubstring(EventTrussPushStarted)))
 			})
@@ -4560,9 +4559,9 @@ var _ = Describe("BasetenModel Controller", func() {
 					return "", nil
 				}
 
-				pushCalled := false
+				var pushCalled atomic.Bool
 				mockPusher.PushFromConfigFunc = func(ctx context.Context, configYAML, setupScript []byte, modelName, team, deploymentName, environment string) (*truss.PushResult, error) {
-					pushCalled = true
+					pushCalled.Store(true)
 					Expect(modelName).To(Equal(testModelName))
 					return &truss.PushResult{ModelID: "new-model-id", DeploymentID: "new-dep-id"}, nil
 				}
@@ -4571,7 +4570,7 @@ var _ = Describe("BasetenModel Controller", func() {
 				Expect(err).NotTo(HaveOccurred())
 				Expect(result.RequeueAfter).To(Equal(10 * time.Second))
 
-				Eventually(func() bool { return pushCalled }, 2*time.Second, 100*time.Millisecond).Should(BeTrue(), "async push should be called to create model+deployment")
+				Eventually(pushCalled.Load, 2*time.Second, 100*time.Millisecond).Should(BeTrue(), "async push should be called to create model+deployment")
 
 				events := drainEvents()
 				Expect(events).NotTo(ContainElement(ContainSubstring("ModelNotFound")), "should not emit ModelNotFound for trussConfig")
@@ -4589,9 +4588,9 @@ var _ = Describe("BasetenModel Controller", func() {
 				mockClient.FindModelIDByNameFunc = func(ctx context.Context, modelName, team string) (string, error) {
 					return "", nil
 				}
-				pushCalled := false
+				var pushCalled atomic.Bool
 				mockPusher.PushFromConfigFunc = func(ctx context.Context, configYAML, setupScript []byte, modelName, team, deploymentName, environment string) (*truss.PushResult, error) {
-					pushCalled = true
+					pushCalled.Store(true)
 					return &truss.PushResult{ModelID: "new-model-id", DeploymentID: "new-dep-id"}, nil
 				}
 
@@ -4599,7 +4598,7 @@ var _ = Describe("BasetenModel Controller", func() {
 				Expect(err).NotTo(HaveOccurred())
 				Expect(result.RequeueAfter).To(Equal(10*time.Second), "should requeue 10s for push polling")
 
-				Eventually(func() bool { return pushCalled }, 2*time.Second, 100*time.Millisecond).Should(BeTrue(), "first-create should run push regardless of policy")
+				Eventually(pushCalled.Load, 2*time.Second, 100*time.Millisecond).Should(BeTrue(), "first-create should run push regardless of policy")
 
 				status := getModelStatus(name)
 				Expect(status.Message).NotTo(ContainSubstring("blocks recreation"))
@@ -4623,9 +4622,9 @@ var _ = Describe("BasetenModel Controller", func() {
 				mockClient.FindModelIDByNameFunc = func(ctx context.Context, modelName, team string) (string, error) {
 					return "", nil
 				}
-				pushCalled := false
+				var pushCalled atomic.Bool
 				mockPusher.PushFromConfigFunc = func(ctx context.Context, configYAML, setupScript []byte, modelName, team, deploymentName, environment string) (*truss.PushResult, error) {
-					pushCalled = true
+					pushCalled.Store(true)
 					return nil, nil
 				}
 
@@ -4633,7 +4632,7 @@ var _ = Describe("BasetenModel Controller", func() {
 				Expect(err).NotTo(HaveOccurred())
 				Expect(result.RequeueAfter).To(Equal(5*time.Minute), "should requeue 5m while stuck under sole-manager mode")
 
-				Consistently(func() bool { return pushCalled }, 500*time.Millisecond, 100*time.Millisecond).Should(BeFalse(), "truss push must not run for previously-existed model under Delete policy")
+				Consistently(pushCalled.Load, 500*time.Millisecond, 100*time.Millisecond).Should(BeFalse(), "truss push must not run for previously-existed model under Delete policy")
 
 				status := getModelStatus(name)
 				Expect(status.DeploymentStatus).To(Equal(baseten.DeploymentStatusFailed))
@@ -4668,9 +4667,9 @@ var _ = Describe("BasetenModel Controller", func() {
 				mockClient.FindModelIDByNameFunc = func(ctx context.Context, modelName, team string) (string, error) {
 					return "", nil
 				}
-				pushCalled := false
+				var pushCalled atomic.Bool
 				mockPusher.PushFromConfigFunc = func(ctx context.Context, configYAML, setupScript []byte, modelName, team, deploymentName, environment string) (*truss.PushResult, error) {
-					pushCalled = true
+					pushCalled.Store(true)
 					return nil, nil
 				}
 
@@ -4678,7 +4677,7 @@ var _ = Describe("BasetenModel Controller", func() {
 				Expect(err).NotTo(HaveOccurred())
 				Expect(result.RequeueAfter).To(Equal(5*time.Minute), "should requeue 5m while stuck under sole-manager mode")
 
-				Consistently(func() bool { return pushCalled }, 500*time.Millisecond, 100*time.Millisecond).Should(BeFalse(), "truss push must not run for previously-existed model under DeleteWithGuardrails policy")
+				Consistently(pushCalled.Load, 500*time.Millisecond, 100*time.Millisecond).Should(BeFalse(), "truss push must not run for previously-existed model under DeleteWithGuardrails policy")
 
 				status := getModelStatus(name)
 				Expect(status.DeploymentStatus).To(Equal(baseten.DeploymentStatusFailed))
@@ -4705,9 +4704,9 @@ var _ = Describe("BasetenModel Controller", func() {
 				mockClient.FindModelIDByNameFunc = func(ctx context.Context, modelName, team string) (string, error) {
 					return "", nil
 				}
-				pushCalled := false
+				var pushCalled atomic.Bool
 				mockPusher.PushFromConfigFunc = func(ctx context.Context, configYAML, setupScript []byte, modelName, team, deploymentName, environment string) (*truss.PushResult, error) {
-					pushCalled = true
+					pushCalled.Store(true)
 					return &truss.PushResult{ModelID: "new-model-id", DeploymentID: "new-dep-id"}, nil
 				}
 
@@ -4715,7 +4714,7 @@ var _ = Describe("BasetenModel Controller", func() {
 				Expect(err).NotTo(HaveOccurred())
 				Expect(result.RequeueAfter).To(Equal(10*time.Second), "should requeue 10s for push polling")
 
-				Eventually(func() bool { return pushCalled }, 2*time.Second, 100*time.Millisecond).Should(BeTrue(), "first-create should run push regardless of policy")
+				Eventually(pushCalled.Load, 2*time.Second, 100*time.Millisecond).Should(BeTrue(), "first-create should run push regardless of policy")
 
 				status := getModelStatus(name)
 				Expect(status.Message).NotTo(ContainSubstring("blocks recreation"))
