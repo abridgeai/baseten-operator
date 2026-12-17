@@ -62,6 +62,7 @@ const (
 	// trussPushStaleTimeout is the safety net for clearing stale TRUSS_PUSHING state
 	// if the goroutine is killed before it can write back (e.g., pod restart).
 	trussPushStaleTimeout = 5 * time.Minute
+	pushResultTimeout     = 10 * time.Second
 
 	maxPushErrorLen = 512
 
@@ -99,7 +100,7 @@ type BasetenModelReconciler struct {
 	PushSemaphore           chan struct{} // bounds concurrent async truss push goroutines
 
 	pollState sync.Map // client.ObjectKey -> pollState; one key never reconciles concurrently
-	binding   sync.Map // ML model name -> in-progress first binding or teardown on this leader
+	binding   sync.Map // modelBinding -> in-progress first binding or teardown on this leader
 }
 
 type pollState struct {
@@ -152,10 +153,11 @@ func (r *BasetenModelReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	// Serialize the lookup through persistence of TRUSS_PUSHING, not just
 	// goroutine launch. The live sibling check covers the async part.
 	if r.BasetenProfile == mlProfile && mode == modelsv1alpha1.ModeReconcile && (model.Status.ModelID == "" || !model.DeletionTimestamp.IsZero()) {
-		if _, busy := r.binding.LoadOrStore(model.Spec.ModelName, struct{}{}); busy {
+		key := bindingFor(model)
+		if _, busy := r.binding.LoadOrStore(key, struct{}{}); busy {
 			return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 		}
-		defer r.binding.Delete(model.Spec.ModelName)
+		defer r.binding.Delete(key)
 	}
 	if handled, result, err := r.reconcileLifecycle(ctx, model); handled {
 		return result, err
@@ -689,6 +691,12 @@ func (r *BasetenModelReconciler) reconcileDeletion(ctx context.Context, model *m
 		policy = modelsv1alpha1.DeletionPolicyRetain
 	}
 
+	// The CR holds the sibling-visible reservation even if the mode or policy changes mid-push.
+	modelID := model.Status.ModelID
+	if (r.BasetenProfile == mlProfile || (modelID == "" && deletesModel(model))) && pushInFlight(model) {
+		return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
+	}
+
 	// Only Reconcile + (Delete | DeleteWithGuardrails) actually mutates Baseten.
 	if !deletesModel(model) {
 		logger.Info("Releasing finalizer (no Baseten mutation)",
@@ -696,10 +704,6 @@ func (r *BasetenModelReconciler) reconcileDeletion(ctx context.Context, model *m
 		return r.releaseFinalizer(ctx, model)
 	}
 
-	modelID := model.Status.ModelID
-	if (modelID == "" || r.BasetenProfile == mlProfile) && pushInFlight(model) {
-		return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
-	}
 	if modelID == "" {
 		if r.BasetenProfile == mlProfile && (model.Status.ModelIDResolvedTime != nil || model.Status.TrussPushStatus != "") {
 			// The first push may have committed without reporting its ID.
@@ -719,8 +723,12 @@ func (r *BasetenModelReconciler) reconcileDeletion(ctx context.Context, model *m
 		if gone {
 			return r.releaseFinalizer(ctx, model)
 		}
-		if err := r.checkSiblings(ctx, model, modelID); err != nil {
+		guarded, err := r.checkSiblings(ctx, model, modelID)
+		if err != nil {
 			return r.blockOwnership(ctx, model, err.Error())
+		}
+		if guarded {
+			policy = modelsv1alpha1.DeletionPolicyDeleteWithGuardrails
 		}
 	}
 
@@ -976,6 +984,10 @@ func (r *BasetenModelReconciler) reconcileObserve(ctx context.Context, model *mo
 
 	// Compose status from observed environment state.
 	su := r.composeObserveStatus(model, env, sourceDeploymentName, modelID)
+	if r.BasetenProfile == mlProfile && env.CandidateDeployment == nil &&
+		(su.deploymentStatus == baseten.DeploymentStatusActive || su.deploymentStatus == baseten.DeploymentStatusScaledToZero) {
+		su.sourceDeploymentName = sourceDeploymentName
+	}
 	if r.BasetenProfile == mlProfile && env.CandidateDeployment != nil {
 		su.clearCandidate = false
 		su.candidateDeploymentID = env.CandidateDeployment.ID
@@ -1036,14 +1048,16 @@ func currentServesSource(model *modelsv1alpha1.BasetenModel, env *baseten.Enviro
 }
 
 // composeObserveStatus builds a statusUpdate that reflects observed Baseten
-// state: steady (plain prefix match, without the currentServesSource tiebreak
-// of Reconcile), promoting, and not-yet-promoted, with mode-specific phrasing
-// where Observe can't act ("awaiting reconciliation", "observe mode does not create").
+// state. ML observers must use the writer's rollback tie-break on every poll.
 func (r *BasetenModelReconciler) composeObserveStatus(model *modelsv1alpha1.BasetenModel, env *baseten.Environment, sourceDeploymentName, modelID string) statusUpdate {
 	envName := model.Spec.Environment.Name
 
 	// Current deployment matches spec source: steady state (possibly with drift).
-	if env.CurrentDeployment != nil && baseten.DeploymentNameMatchesPrefix(env.CurrentDeployment.Name, sourceDeploymentName) {
+	matches := env.CurrentDeployment != nil && baseten.DeploymentNameMatchesPrefix(env.CurrentDeployment.Name, sourceDeploymentName)
+	if r.BasetenProfile == mlProfile {
+		matches = currentServesSource(model, env, sourceDeploymentName)
+	}
+	if matches {
 		msg := steadyStateMessage(env.CurrentDeployment, envName, env.AutoscalingSettings)
 		msg += observeDriftSuffix(model, env)
 		if baseten.IsTerminalFailure(env.CurrentDeployment.Status) {
@@ -1163,6 +1177,14 @@ func (r *BasetenModelReconciler) handleCandidateFailure(
 		candidateID := candidate.ID
 		if candidateID == "" {
 			candidateID = model.Status.CandidateDeploymentID
+		}
+		if r.BasetenProfile == mlProfile {
+			// Retry can exit on backoff or a declined API call. Revoke readiness first.
+			su.candidateDeploymentID = candidateID
+			su.message = candidateFailedMessage(env.CurrentDeployment, candidate)
+			if err := r.updateStatus(ctx, model, su); err != nil {
+				return ctrl.Result{}, err
+			}
 		}
 		if candidateID != "" {
 			if result, shouldReturn := r.tryRetryDeployment(ctx, model, modelID, candidateID, candidate.Name, candidate.Status); shouldReturn {
@@ -1326,7 +1348,7 @@ func (r *BasetenModelReconciler) resolveModelID(ctx context.Context, model *mode
 	}
 
 	if r.BasetenProfile == mlProfile {
-		if err := r.checkSiblings(ctx, model, modelID); err != nil {
+		if _, err := r.checkSiblings(ctx, model, modelID); err != nil {
 			if err == errSiblingPush {
 				return "", &ctrl.Result{RequeueAfter: 10 * time.Second}, r.updateStatus(ctx, model, statusUpdate{
 					deploymentStatus: statusPending, message: err.Error(),
@@ -1577,7 +1599,9 @@ func (r *BasetenModelReconciler) reconcileTrussDeployment(ctx context.Context, m
 // environment that does not exist yet fails, and the environment is only created after
 // the first push (Step 2), so that case keeps the standalone path.
 func (r *BasetenModelReconciler) pushEnvironment(ctx context.Context, model *modelsv1alpha1.BasetenModel, modelID string) string {
-	if modelID == "" {
+	// A name-based push into an environment can promote before we check the returned ID.
+	// Stage ML builds standalone. The next reconcile verifies the pin before promotion.
+	if modelID == "" || r.BasetenProfile == mlProfile {
 		return ""
 	}
 	envName := model.Spec.Environment.Name
@@ -1594,15 +1618,31 @@ func (r *BasetenModelReconciler) asyncPush(model *modelsv1alpha1.BasetenModel, c
 		defer func() { <-r.PushSemaphore }()
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), trussPushStaleTimeout)
+	deadline := time.Now().Add(trussPushStaleTimeout)
+	if r.BasetenProfile == mlProfile {
+		// A slow reservation write consumes push time. Leave room for the callback
+		// before a sibling can reclaim this reservation.
+		deadline = model.Status.TrussPushTime.Add(trussPushStaleTimeout - pushResultTimeout)
+	}
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
+	if err := ctx.Err(); err != nil {
+		r.updatePushStatus(model, nil, err)
+		return
+	}
 
 	result, err := r.TrussPusher.PushFromConfig(ctx, configYAML, setupScript, model.Spec.ModelName, model.Spec.Team, model.Status.SourceDeploymentName, environment)
 	r.updatePushStatus(model, result, err)
 }
 
 func (r *BasetenModelReconciler) updatePushStatus(started *modelsv1alpha1.BasetenModel, result *truss.PushResult, pushErr error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	deadline := time.Now().Add(pushResultTimeout)
+	if r.BasetenProfile == mlProfile && started.Status.TrussPushTime != nil {
+		if expiry := started.Status.TrussPushTime.Add(trussPushStaleTimeout); expiry.Before(deadline) {
+			deadline = expiry
+		}
+	}
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
 
 	logger := log.FromContext(ctx).WithValues("model", started.Name, "deploymentName", started.Status.SourceDeploymentName)

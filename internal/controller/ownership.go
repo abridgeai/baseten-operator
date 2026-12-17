@@ -61,6 +61,14 @@ func (r *BasetenModelReconciler) verifyBinding(ctx context.Context, model *model
 	return false, nil
 }
 
+type modelBinding struct {
+	team, name string
+}
+
+func bindingFor(model *modelsv1alpha1.BasetenModel) modelBinding {
+	return modelBinding{team: model.Spec.Team, name: model.Spec.ModelName}
+}
+
 func pushInFlight(model *modelsv1alpha1.BasetenModel) bool {
 	return model.Status.TrussPushStatus == statusTrussPushing && model.Status.TrussPushTime != nil &&
 		time.Since(model.Status.TrussPushTime.Time) < trussPushStaleTimeout
@@ -68,27 +76,42 @@ func pushInFlight(model *modelsv1alpha1.BasetenModel) bool {
 
 // Environment CRs share one Baseten model. Read through the API server on first
 // binding and teardown: the informer can lag a sibling's push reservation.
-func (r *BasetenModelReconciler) checkSiblings(ctx context.Context, model *modelsv1alpha1.BasetenModel, id string) error {
+// During deletion, the strongest policy on any terminating sibling protects the whole model.
+func (r *BasetenModelReconciler) checkSiblings(ctx context.Context, model *modelsv1alpha1.BasetenModel, id string) (guarded bool, err error) {
 	var models modelsv1alpha1.BasetenModelList
 	if err := r.APIReader.List(ctx, &models); err != nil {
-		return fmt.Errorf("cannot verify sibling environments: %w", err)
+		return false, fmt.Errorf("cannot verify sibling environments: %w", err)
 	}
 	for i := range models.Items {
 		other := &models.Items[i]
 		if other.UID == model.UID || other.Spec.ModelName != model.Spec.ModelName {
 			continue
 		}
+		if other.Spec.Team != model.Spec.Team {
+			// A team may be set after first binding. A conflicting team
+			// cannot release another resource's hold on the same pin.
+			if id != "" && other.Status.ModelID == id {
+				return false, fmt.Errorf("sibling %s pins model ID %q under another team", other.Name, id)
+			}
+			if other.Spec.Team == "" || model.Spec.Team == "" {
+				return false, fmt.Errorf("cannot distinguish model %q from sibling %s without an explicit team on both", model.Spec.ModelName, other.Name)
+			}
+			continue
+		}
 		if pushInFlight(other) {
-			return errSiblingPush
+			return false, errSiblingPush
 		}
 		if other.Status.ModelID != "" && other.Status.ModelID != id {
-			return fmt.Errorf("sibling %s is pinned to a different model ID %q", other.Name, other.Status.ModelID)
+			return false, fmt.Errorf("sibling %s is pinned to a different model ID %q", other.Name, other.Status.ModelID)
 		}
-		if !model.DeletionTimestamp.IsZero() && (other.DeletionTimestamp.IsZero() || !deletesModel(other)) {
-			return fmt.Errorf("sibling %s still retains this model", other.Name)
+		if !model.DeletionTimestamp.IsZero() {
+			if other.DeletionTimestamp.IsZero() || !deletesModel(other) {
+				return false, fmt.Errorf("sibling %s still retains this model", other.Name)
+			}
+			guarded = guarded || other.Spec.DeletionPolicy == modelsv1alpha1.DeletionPolicyDeleteWithGuardrails
 		}
 	}
-	return nil
+	return guarded, nil
 }
 
 func deletesModel(model *modelsv1alpha1.BasetenModel) bool {
