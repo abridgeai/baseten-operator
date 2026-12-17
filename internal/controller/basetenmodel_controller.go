@@ -263,6 +263,11 @@ func (r *BasetenModelReconciler) reconcileWriter(ctx context.Context, model *mod
 			replicaCount:         env.CurrentDeployment.ActiveReplicaCount,
 		}
 
+		if r.BasetenProfile == mlProfile {
+			// A writer can adopt an existing deployment without ever promoting it.
+			su.sourceDeploymentName = sourceDeploymentName
+		}
+
 		if model.Status.CandidateDeploymentID != "" || model.Status.CandidateDeploymentName != "" {
 			logger.Info("Promotion complete, clearing candidate fields")
 			su.clearCandidate = true
@@ -710,6 +715,12 @@ func (r *BasetenModelReconciler) reconcileDeletion(ctx context.Context, model *m
 			id, err := r.BasetenClient.FindModelIDByName(ctx, model.Spec.ModelName, model.Spec.Team)
 			if err != nil || id != "" {
 				return r.blockOwnership(ctx, model, "no pinned model ID after push or prior binding; cannot confirm deletion")
+			}
+		}
+		if r.BasetenProfile == mlProfile && policy == modelsv1alpha1.DeletionPolicyDeleteWithGuardrails {
+			// Keep the stronger policy visible until any pinned deleter has finished.
+			if _, err := r.checkSiblings(ctx, model, ""); err != nil {
+				return r.blockOwnership(ctx, model, err.Error())
 			}
 		}
 		logger.Info("Releasing finalizer (deletionPolicy Delete but status.modelID empty)", "model", model.Name)

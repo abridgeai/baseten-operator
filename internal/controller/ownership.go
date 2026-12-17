@@ -98,6 +98,14 @@ func (r *BasetenModelReconciler) checkSiblings(ctx context.Context, model *model
 			}
 			continue
 		}
+		if id == "" && !model.DeletionTimestamp.IsZero() {
+			// Two unbound resources cannot delete the vendor model. Only wait
+			// for a terminating sibling capable of deleting it.
+			if !other.DeletionTimestamp.IsZero() && deletesModel(other) && (other.Status.ModelID != "" || pushInFlight(other)) {
+				return false, fmt.Errorf("waiting for terminating sibling %s to finish guarded deletion", other.Name)
+			}
+			continue
+		}
 		if pushInFlight(other) {
 			return false, errSiblingPush
 		}

@@ -394,9 +394,9 @@ var _ = Describe("BasetenModel Controller", func() {
 				Entry("pause", "ml-flight-pause", modelsv1alpha1.ModePause),
 				Entry("observe", "ml-flight-observe", modelsv1alpha1.ModeObserve))
 
-			It("applies a terminating sibling's guardrails to an unguarded delete", func() {
-				first := newTestModel("ml-guard-delete")
-				first.Spec.ModelName = "ml-v1-mixed" + mlSuffix
+			DescribeTable("applies a terminating sibling's guardrails to an unguarded delete", func(suffix string, bound bool) {
+				first := newTestModel("ml-guard-" + suffix)
+				first.Spec.ModelName = "ml-v1-mixed-" + suffix + mlSuffix
 				first.Spec.DeletionPolicy = modelsv1alpha1.DeletionPolicyDelete
 				second := first.DeepCopy()
 				second.Name += "-guarded"
@@ -406,9 +406,17 @@ var _ = Describe("BasetenModel Controller", func() {
 				second.Spec.DeletionPolicy = modelsv1alpha1.DeletionPolicyDeleteWithGuardrails
 				for _, m := range []*modelsv1alpha1.BasetenModel{first, second} {
 					Expect(k8sClient.Create(ctx, m)).To(Succeed())
-					m.Status.ModelID = testModelID
+					if bound || m == first {
+						m.Status.ModelID = testModelID
+					}
 					Expect(k8sClient.Status().Update(ctx, m)).To(Succeed())
 					Expect(k8sClient.Delete(ctx, m)).To(Succeed())
+				}
+				if !bound {
+					result, err := reconcileByName(second.Name)
+					Expect(err).NotTo(HaveOccurred())
+					Expect(result.RequeueAfter).To(BeNumerically(">", 0))
+					Expect(getModelStatus(second.Name).ModelID).To(BeEmpty())
 				}
 				mockModelFound()
 				replicas := int32(1)
@@ -425,7 +433,14 @@ var _ = Describe("BasetenModel Controller", func() {
 				_, err = reconcileByName(first.Name)
 				Expect(err).NotTo(HaveOccurred())
 				Expect(deletes).To(Equal(1))
-			})
+				if !bound {
+					_, err = reconcileByName(second.Name)
+					Expect(err).NotTo(HaveOccurred())
+					key := types.NamespacedName{Name: second.Name, Namespace: second.Namespace}
+					Expect(errors.IsNotFound(k8sClient.Get(ctx, key, second))).To(BeTrue())
+					Expect(deletes).To(Equal(1))
+				}
+			}, Entry("bound sibling", "bound", true), Entry("unbound sibling reconciles first", "unbound", false))
 
 			It("lets separate explicit teams bind the same model name concurrently", func() {
 				first := newTestModel("ml-team-first")
@@ -479,6 +494,34 @@ var _ = Describe("BasetenModel Controller", func() {
 				Expect(err).NotTo(HaveOccurred())
 				Expect(getModelStatus(first.Name).DeploymentStatus).To(Equal(statusDeleteBlocked))
 			}, Entry("unspecified team", "unset", "", ""), Entry("same pin in two teams", "shared", "previous-team", testModelID))
+
+			It("remembers a source adopted by an ML writer and promotes a shorter rollback", func() {
+				m := newTestModel("ml-writer-adopt")
+				m.Spec.ModelName = "ml-v1-adopt" + mlSuffix
+				m.Spec.SourceDeploymentName = "p-1.3"
+				defer cleanupModel(m.Name)
+				mockModelFound()
+				mockEnvWithSettings(&baseten.Deployment{ID: "old", Name: "p-1.3", Status: baseten.DeploymentStatusActive}, nil)
+				_, err := reconcileModel(m)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(k8sClient.Get(ctx, types.NamespacedName{Name: m.Name, Namespace: m.Namespace}, m)).To(Succeed())
+				Expect(m.Status.SourceDeploymentName).To(Equal("p-1.3"))
+				m.Spec.SourceDeploymentName = "p-1"
+				Expect(k8sClient.Update(ctx, m)).To(Succeed())
+				mockClient.FindDeploymentIDByNameFunc = func(_ context.Context, _, name string) (string, string, error) {
+					Expect(name).To(Equal("p-1"))
+					return testDeploymentID, baseten.DeploymentStatusActive, nil
+				}
+				promoted := ""
+				mockClient.PromoteFunc = func(_ context.Context, _, id, _ string, _ *modelsv1alpha1.PromotionSettingsConfig) (*baseten.Deployment, error) {
+					promoted = id
+					return &baseten.Deployment{ID: "new", Name: "p-1.4", Status: baseten.DeploymentStatusDeploying}, nil
+				}
+				_, err = reconcileByName(m.Name)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(promoted).To(Equal(testDeploymentID))
+				Expect(getCondition(getModelStatus(m.Name).Conditions, conditionReady).Status).To(Equal(metav1.ConditionFalse))
+			})
 
 			It("remembers the observed source while a numeric-suffix rollback is ambiguous", func() {
 				m := newTestModel("ml-rollback-tie")
