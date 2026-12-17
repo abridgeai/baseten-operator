@@ -363,6 +363,437 @@ var _ = Describe("BasetenModel Controller", func() {
 			Expect(result.RequeueAfter).To(BeNumerically("<=", base+base/5))
 		}
 
+		const mlSuffix = "-0123456789abcdef"
+		Describe("ML ownership regression", func() {
+			BeforeEach(func() { reconciler.BasetenProfile = mlProfile })
+
+			DescribeTable("retains the finalizer until a reserved push has finished", func(name string, mode modelsv1alpha1.ReconcileMode) {
+				m := newTestModel(name)
+				m.Spec.ModelName = "ml-v1-" + name + mlSuffix
+				m.Spec.DeletionPolicy = modelsv1alpha1.DeletionPolicyRetain
+				m.Spec.Mode = mode
+				Expect(k8sClient.Create(ctx, m)).To(Succeed())
+				m.Status.ModelID = testModelID
+				m.Status.TrussPushStatus = statusTrussPushing
+				m.Status.TrussPushTime = ptr(metav1.Now())
+				Expect(k8sClient.Status().Update(ctx, m)).To(Succeed())
+				Expect(k8sClient.Delete(ctx, m)).To(Succeed())
+				result, err := reconcileByName(name)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(result.RequeueAfter).To(BeNumerically(">", 0))
+				key := types.NamespacedName{Name: name, Namespace: "default"}
+				Expect(k8sClient.Get(ctx, key, m)).To(Succeed())
+				Expect(m.Finalizers).To(ContainElement(modelsv1alpha1.FinalizerName))
+				m.Status.TrussPushStatus = statusTrussPushDone
+				m.Status.TrussPushTime = nil
+				Expect(k8sClient.Status().Update(ctx, m)).To(Succeed())
+				_, err = reconcileByName(name)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(errors.IsNotFound(k8sClient.Get(ctx, key, m))).To(BeTrue())
+			}, Entry("retain", "ml-flight-retain", modelsv1alpha1.ModeReconcile),
+				Entry("pause", "ml-flight-pause", modelsv1alpha1.ModePause),
+				Entry("observe", "ml-flight-observe", modelsv1alpha1.ModeObserve))
+
+			DescribeTable("applies a terminating sibling's guardrails to an unguarded delete", func(suffix string, bound bool) {
+				first := newTestModel("ml-guard-" + suffix)
+				first.Spec.ModelName = "ml-v1-mixed-" + suffix + mlSuffix
+				first.Spec.DeletionPolicy = modelsv1alpha1.DeletionPolicyDelete
+				second := first.DeepCopy()
+				second.Name += "-guarded"
+				defer cleanupModel(first.Name)
+				defer cleanupModel(second.Name)
+				second.Spec.Environment.Name = "guarded"
+				second.Spec.DeletionPolicy = modelsv1alpha1.DeletionPolicyDeleteWithGuardrails
+				for _, m := range []*modelsv1alpha1.BasetenModel{first, second} {
+					Expect(k8sClient.Create(ctx, m)).To(Succeed())
+					if bound || m == first {
+						m.Status.ModelID = testModelID
+					}
+					Expect(k8sClient.Status().Update(ctx, m)).To(Succeed())
+					Expect(k8sClient.Delete(ctx, m)).To(Succeed())
+				}
+				if !bound {
+					result, err := reconcileByName(second.Name)
+					Expect(err).NotTo(HaveOccurred())
+					Expect(result.RequeueAfter).To(BeNumerically(">", 0))
+					Expect(getModelStatus(second.Name).ModelID).To(BeEmpty())
+				}
+				mockModelFound()
+				replicas := int32(1)
+				mockClient.ListEnvironmentsFunc = func(context.Context, string) ([]baseten.Environment, error) {
+					return []baseten.Environment{{Name: second.Spec.Environment.Name, CurrentDeployment: &baseten.Deployment{ActiveReplicaCount: replicas}, AutoscalingSettings: testAutoscalingSettings()}}, nil
+				}
+				deletes := 0
+				mockClient.DeleteModelFunc = func(context.Context, string) error { deletes++; return nil }
+				_, err := reconcileByName(first.Name)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(deletes).To(BeZero())
+				Expect(getModelStatus(first.Name).DeploymentStatus).To(Equal(statusDeleteBlocked))
+				replicas = 0
+				_, err = reconcileByName(first.Name)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(deletes).To(Equal(1))
+				if !bound {
+					_, err = reconcileByName(second.Name)
+					Expect(err).NotTo(HaveOccurred())
+					key := types.NamespacedName{Name: second.Name, Namespace: second.Namespace}
+					Expect(errors.IsNotFound(k8sClient.Get(ctx, key, second))).To(BeTrue())
+					Expect(deletes).To(Equal(1))
+				}
+			}, Entry("bound sibling", "bound", true), Entry("unbound sibling reconciles first", "unbound", false))
+
+			It("lets separate explicit teams bind the same model name concurrently", func() {
+				first := newTestModel("ml-team-first")
+				first.Spec.ModelName = "ml-v1-scoped" + mlSuffix
+				first.Spec.Team = "one"
+				second := first.DeepCopy()
+				second.Name = "ml-team-second"
+				second.Spec.Team = "two"
+				defer cleanupModel(first.Name)
+				defer cleanupModel(second.Name)
+				Expect(k8sClient.Create(ctx, second)).To(Succeed())
+				mockEnvWithSettings(&baseten.Deployment{Name: testSourceDep, Status: baseten.DeploymentStatusActive}, nil)
+				mockClient.FindModelIDByNameFunc = func(_ context.Context, _ string, team string) (string, error) {
+					if team == "one" {
+						_, err := reconcileByName(second.Name)
+						Expect(err).NotTo(HaveOccurred())
+					}
+					return team + "-id", nil
+				}
+				_, err := reconcileModel(first)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(getModelStatus(second.Name).ModelID).To(Equal("two-id"))
+				Expect(getModelStatus(first.Name).ModelID).To(Equal("one-id"))
+			})
+
+			DescribeTable("blocks deletion when a same-name sibling's team is ambiguous", func(suffix, team, pin string) {
+				first := newTestModel("ml-scope-" + suffix)
+				first.Spec.ModelName = "ml-v1-scope-" + suffix + mlSuffix
+				first.Spec.Team = "current-team"
+				first.Spec.DeletionPolicy = modelsv1alpha1.DeletionPolicyDelete
+				second := first.DeepCopy()
+				second.Name += "-retained"
+				second.Spec.Environment.Name = "retained"
+				second.Spec.Team = team
+				second.Spec.DeletionPolicy = modelsv1alpha1.DeletionPolicyRetain
+				defer cleanupModel(first.Name)
+				defer cleanupModel(second.Name)
+				Expect(k8sClient.Create(ctx, first)).To(Succeed())
+				first.Status.ModelID = testModelID
+				Expect(k8sClient.Status().Update(ctx, first)).To(Succeed())
+				Expect(k8sClient.Create(ctx, second)).To(Succeed())
+				second.Status.ModelID = pin
+				Expect(k8sClient.Status().Update(ctx, second)).To(Succeed())
+				Expect(k8sClient.Delete(ctx, first)).To(Succeed())
+				mockModelFound()
+				mockClient.DeleteModelFunc = func(context.Context, string) error {
+					Fail("an ambiguous model must not be deleted")
+					return nil
+				}
+				_, err := reconcileByName(first.Name)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(getModelStatus(first.Name).DeploymentStatus).To(Equal(statusDeleteBlocked))
+			}, Entry("unspecified team", "unset", "", ""), Entry("same pin in two teams", "shared", "previous-team", testModelID))
+
+			It("remembers a source adopted by an ML writer and promotes a shorter rollback", func() {
+				m := newTestModel("ml-writer-adopt")
+				m.Spec.ModelName = "ml-v1-adopt" + mlSuffix
+				m.Spec.SourceDeploymentName = "p-1.3"
+				defer cleanupModel(m.Name)
+				mockModelFound()
+				mockEnvWithSettings(&baseten.Deployment{ID: "old", Name: "p-1.3", Status: baseten.DeploymentStatusActive}, nil)
+				_, err := reconcileModel(m)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(k8sClient.Get(ctx, types.NamespacedName{Name: m.Name, Namespace: m.Namespace}, m)).To(Succeed())
+				Expect(m.Status.SourceDeploymentName).To(Equal("p-1.3"))
+				m.Spec.SourceDeploymentName = "p-1"
+				Expect(k8sClient.Update(ctx, m)).To(Succeed())
+				mockClient.FindDeploymentIDByNameFunc = func(_ context.Context, _, name string) (string, string, error) {
+					Expect(name).To(Equal("p-1"))
+					return testDeploymentID, baseten.DeploymentStatusActive, nil
+				}
+				promoted := ""
+				mockClient.PromoteFunc = func(_ context.Context, _, id, _ string, _ *modelsv1alpha1.PromotionSettingsConfig) (*baseten.Deployment, error) {
+					promoted = id
+					return &baseten.Deployment{ID: "new", Name: "p-1.4", Status: baseten.DeploymentStatusDeploying}, nil
+				}
+				_, err = reconcileByName(m.Name)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(promoted).To(Equal(testDeploymentID))
+				Expect(getCondition(getModelStatus(m.Name).Conditions, conditionReady).Status).To(Equal(metav1.ConditionFalse))
+			})
+
+			It("remembers the observed source while a numeric-suffix rollback is ambiguous", func() {
+				m := newTestModel("ml-rollback-tie")
+				m.Spec.ModelName = "ml-v1-rollback" + mlSuffix
+				m.Spec.Mode = modelsv1alpha1.ModeObserve
+				m.Spec.SourceDeploymentName = "p-1.3"
+				defer cleanupModel(m.Name)
+				mockModelFound()
+				current := &baseten.Deployment{ID: "old", Name: "p-1.3", Status: baseten.DeploymentStatusActive}
+				mockEnvWithSettings(current, nil)
+				_, err := reconcileModel(m)
+				Expect(err).NotTo(HaveOccurred())
+				key := types.NamespacedName{Name: m.Name, Namespace: m.Namespace}
+				Expect(k8sClient.Get(ctx, key, m)).To(Succeed())
+				Expect(getCondition(m.Status.Conditions, conditionReady).Status).To(Equal(metav1.ConditionTrue))
+				m.Spec.SourceDeploymentName = "p-1"
+				Expect(k8sClient.Update(ctx, m)).To(Succeed())
+				for range 2 {
+					_, err = reconcileByName(m.Name)
+					Expect(err).NotTo(HaveOccurred())
+					s := getModelStatus(m.Name)
+					Expect(getCondition(s.Conditions, conditionReady).Status).To(Equal(metav1.ConditionFalse))
+					Expect(s.SourceDeploymentName).To(Equal("p-1.3"))
+				}
+				current.Name = "p-1.4"
+				current.ID = "new"
+				_, err = reconcileByName(m.Name)
+				Expect(err).NotTo(HaveOccurred())
+				s := getModelStatus(m.Name)
+				Expect(getCondition(s.Conditions, conditionReady).Status).To(Equal(metav1.ConditionTrue))
+				Expect(s.SourceDeploymentName).To(Equal("p-1"))
+			})
+
+			DescribeTable("publishes a failed candidate before retry exits", func(reason string) {
+				m := newTestModel("ml-retry-" + reason)
+				m.Spec.ModelName = "ml-v1-retry-" + reason + mlSuffix
+				defer cleanupModel(m.Name)
+				mockModelFound()
+				current := &baseten.Deployment{Name: testSourceDep, Status: baseten.DeploymentStatusActive}
+				mockEnvWithSettings(current, nil)
+				_, err := reconcileModel(m)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(k8sClient.Get(ctx, types.NamespacedName{Name: m.Name, Namespace: m.Namespace}, m)).To(Succeed())
+				Expect(getCondition(m.Status.Conditions, conditionReady).Status).To(Equal(metav1.ConditionTrue))
+				if reason == "backoff" {
+					m.Status.NextRetryTime = ptr(metav1.NewTime(time.Now().Add(time.Minute)))
+					Expect(k8sClient.Status().Update(ctx, m)).To(Succeed())
+				}
+				candidate := &baseten.Deployment{ID: "broken", Name: testSourceDep + ".7", Status: baseten.DeploymentStatusBuildFailed}
+				mockEnvWithSettings(current, candidate)
+				mockClient.FindDeploymentIDByNameFunc = func(context.Context, string, string) (string, string, error) {
+					return candidate.ID, candidate.Status, nil
+				}
+				mockClient.RetryDeploymentFunc = func(context.Context, string, string) (*baseten.RetryResponse, error) {
+					Expect(reason).NotTo(Equal("backoff"))
+					if reason == "error" {
+						return nil, fmt.Errorf("retry unavailable")
+					}
+					return &baseten.RetryResponse{Retried: false}, nil
+				}
+				_, err = reconcileByName(m.Name)
+				Expect(err).NotTo(HaveOccurred())
+				s := getModelStatus(m.Name)
+				Expect(getCondition(s.Conditions, conditionReady).Status).To(Equal(metav1.ConditionFalse))
+				Expect(s.CandidateDeploymentName).To(Equal(candidate.Name))
+				Expect(s.CandidateDeploymentID).To(Equal(candidate.ID))
+			}, Entry("backoff", "backoff"), Entry("error", "error"), Entry("declined", "declined"))
+
+			It("stages ML pushes outside the environment until the model ID is verified", func() {
+				m := newTestModel("ml-standalone")
+				mockEnvWithSettings(nil, nil)
+				Expect(reconciler.pushEnvironment(ctx, m, testModelID)).To(BeEmpty())
+				reconciler.BasetenProfile = ""
+				Expect(reconciler.pushEnvironment(ctx, m, testModelID)).To(Equal(testEnvName))
+			})
+
+			DescribeTable("bounds push and callback by the persisted reservation", func(name string, age time.Duration, expectCall bool) {
+				m := newTestModel(name)
+				m.Spec.ModelName = "ml-v1-" + name + mlSuffix
+				defer cleanupModel(m.Name)
+				Expect(k8sClient.Create(ctx, m)).To(Succeed())
+				m.Status.TrussPushTime = ptr(metav1.NewTime(time.Now().Add(-age)))
+				m.Status.TrussPushStatus = statusTrussPushing
+				Expect(k8sClient.Status().Update(ctx, m)).To(Succeed())
+				called := false
+				mockPusher.PushFromConfigFunc = func(pushCtx context.Context, _, _ []byte, _, _, _, _ string) (*truss.PushResult, error) {
+					called = true
+					deadline, ok := pushCtx.Deadline()
+					Expect(ok).To(BeTrue())
+					Expect(deadline).To(BeTemporally("<=", m.Status.TrussPushTime.Add(trussPushStaleTimeout-10*time.Second)))
+					return &truss.PushResult{ModelID: testModelID}, nil
+				}
+				reconciler.asyncPush(m, nil, nil, "")
+				Expect(called).To(Equal(expectCall))
+				if expectCall {
+					Expect(getModelStatus(name).TrussPushStatus).To(Equal(statusTrussPushDone))
+				} else {
+					Expect(getModelStatus(name).TrussPushStatus).To(Equal(statusTrussPushFailed))
+				}
+			}, Entry("delayed write", "ml-late-write", time.Minute, true),
+				Entry("no push budget", "ml-no-budget", trussPushStaleTimeout-5*time.Second, false))
+		})
+
+		Describe("ML model ownership", func() {
+			BeforeEach(func() { reconciler.BasetenProfile = mlProfile })
+
+			It("reserves valid MMS names for the ML profile", func() {
+				maxName := "ml-v1-" + strings.Repeat("a", 60) + mlSuffix
+				Expect(reconciler.ownsName(maxName)).To(BeTrue())
+				for _, name := range []string{"aa-commercial", "ml-v1-", "ml-v1--slug" + mlSuffix, "ml-v1-x-0123456789abcdeF", "ml-v1-" + strings.Repeat("a", 61) + mlSuffix} {
+					Expect(reconciler.ownsName(name)).To(BeFalse(), name)
+				}
+				reconciler.BasetenProfile = ""
+				Expect(reconciler.ownsName(maxName)).To(BeFalse())
+				Expect(reconciler.ownsName("aa-commercial")).To(BeTrue())
+				reconciler.BasetenProfile = "typo"
+				Expect(reconciler.SetupWithManager(nil)).To(HaveOccurred())
+			})
+
+			DescribeTable("refuses unowned writers before adding a finalizer or making any vendor call",
+				func(name, physical string, observeOnly bool) {
+					reconciler.ObserveOnly = observeOnly
+					m := newTestModel(name)
+					m.Finalizers = nil
+					m.Spec.ModelName = physical
+					defer cleanupModel(name)
+					_, err := reconcileModel(m)
+					Expect(err).NotTo(HaveOccurred())
+					Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: "default"}, m)).To(Succeed())
+					Expect(m.Finalizers).To(BeEmpty())
+					Expect(m.Status.DeploymentStatus).To(Equal(baseten.DeploymentStatusFailed))
+				},
+				Entry("wrong profile", "ml-foreign", "aa-commercial", false),
+				Entry("observe-only region", "ml-east", "ml-v1-east"+mlSuffix, true),
+			)
+
+			DescribeTable("holds destructive finalizers without changing Baseten",
+				func(name, physical string, observeOnly bool, policy modelsv1alpha1.DeletionPolicy) {
+					reconciler.ObserveOnly = observeOnly
+					m := newTestModel(name)
+					m.Spec.ModelName = physical
+					m.Spec.DeletionPolicy = policy
+					Expect(k8sClient.Create(ctx, m)).To(Succeed())
+					m.Status.ModelID = "wrong"
+					Expect(k8sClient.Status().Update(ctx, m)).To(Succeed())
+					Expect(k8sClient.Delete(ctx, m)).To(Succeed())
+					if !observeOnly && reconciler.ownsName(physical) {
+						mockModelFound()
+					}
+					_, err := reconcileByName(name)
+					Expect(err).NotTo(HaveOccurred())
+					Expect(getModelStatus(name).DeploymentStatus).To(Equal(statusDeleteBlocked))
+				},
+				Entry("wrong prefix", "ml-delete-foreign", "aa-commercial", false, modelsv1alpha1.DeletionPolicyDelete),
+				Entry("east writer", "ml-delete-east", "ml-v1-east"+mlSuffix, true, modelsv1alpha1.DeletionPolicyDelete),
+				Entry("wrong ID", "ml-delete-id", "ml-v1-id"+mlSuffix, false, modelsv1alpha1.DeletionPolicyDelete),
+				Entry("wrong ID before lowering a floor", "ml-delete-floor", "ml-v1-floor"+mlSuffix, false, modelsv1alpha1.DeletionPolicyDeleteWithGuardrails),
+			)
+
+			DescribeTable("refreshes both conditions, but never follows a replacement model",
+				func(name string, mode modelsv1alpha1.ReconcileMode) {
+					m := newTestModel(name)
+					m.Spec.ModelName = "ml-v1-" + name + mlSuffix
+					m.Spec.Mode = mode
+					reconciler.ObserveOnly = mode == modelsv1alpha1.ModeObserve
+					defer cleanupModel(name)
+					mockModelFound()
+					mockEnvWithSettings(&baseten.Deployment{Name: testSourceDep, Status: baseten.DeploymentStatusActive}, nil)
+					_, err := reconcileModel(m)
+					Expect(err).NotTo(HaveOccurred())
+					Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: "default"}, m)).To(Succeed())
+					Expect(m.Status.ModelID).To(Equal(testModelID))
+					m.Spec.DeletionPolicy = modelsv1alpha1.DeletionPolicyDelete
+					Expect(k8sClient.Update(ctx, m)).To(Succeed())
+					_, err = reconcileByName(name)
+					Expect(err).NotTo(HaveOccurred())
+					s := getModelStatus(name)
+					Expect(getCondition(s.Conditions, conditionReady).Status).To(Equal(metav1.ConditionTrue))
+					for _, typ := range []string{conditionReady, conditionProgressing} {
+						Expect(getCondition(s.Conditions, typ).ObservedGeneration).To(Equal(m.Generation))
+					}
+					mockClient.GetEnvironmentFunc = nil
+					for _, id := range []string{"", "replacement"} {
+						mockClient.FindModelIDByNameFunc = func(context.Context, string, string) (string, error) { return id, nil }
+						_, err = reconcileByName(name)
+						Expect(err).NotTo(HaveOccurred())
+						s = getModelStatus(name)
+						Expect(s.ModelID).To(Equal(testModelID))
+						Expect(getCondition(s.Conditions, conditionReady).Status).To(Equal(metav1.ConditionFalse))
+					}
+				},
+				Entry("central", "ml-central-id", modelsv1alpha1.ModeReconcile),
+				Entry("east", "ml-east-id", modelsv1alpha1.ModeObserve),
+			)
+
+			It("keeps an ML pin across a downstream 404 rather than rebinding by name", func() {
+				m := newTestModel("ml-deployment-missing")
+				m.Spec.ModelName = "ml-v1-deployment" + mlSuffix
+				defer cleanupModel(m.Name)
+				setupThroughStep2()
+				mockClient.FindDeploymentIDByNameFunc = func(context.Context, string, string) (string, string, error) {
+					return "", "", &baseten.APIError{StatusCode: 404}
+				}
+				_, err := reconcileModel(m)
+				Expect(err).To(HaveOccurred())
+				Expect(getModelStatus(m.Name).ModelID).To(Equal(testModelID))
+			})
+
+			It("holds an ambiguous first-push finalizer without deleting by name", func() {
+				m := newTestModel("ml-ambiguous-push")
+				m.Spec.ModelName = "ml-v1-ambiguous" + mlSuffix
+				m.Spec.DeletionPolicy = modelsv1alpha1.DeletionPolicyDelete
+				Expect(k8sClient.Create(ctx, m)).To(Succeed())
+				m.Status.TrussPushStatus = statusTrussPushFailed
+				Expect(k8sClient.Status().Update(ctx, m)).To(Succeed())
+				Expect(k8sClient.Delete(ctx, m)).To(Succeed())
+				mockModelFound()
+				_, err := reconcileByName(m.Name)
+				Expect(err).NotTo(HaveOccurred())
+				s := getModelStatus(m.Name)
+				Expect(s.DeploymentStatus).To(Equal(statusDeleteBlocked))
+				Expect(s.ModelID).To(BeEmpty())
+			})
+
+			It("does not report an ACTIVE candidate as a ready observer", func() {
+				m := newTestModel("ml-candidate")
+				m.Spec.ModelName = "ml-v1-candidate" + mlSuffix
+				m.Spec.Mode = modelsv1alpha1.ModeObserve
+				defer cleanupModel(m.Name)
+				mockModelFound()
+				mockEnvWithSettings(nil, &baseten.Deployment{ID: "candidate", Name: testSourceDep, Status: baseten.DeploymentStatusActive})
+				_, err := reconcileModel(m)
+				Expect(err).NotTo(HaveOccurred())
+				s := getModelStatus(m.Name)
+				Expect(s.CandidateDeploymentID).To(Equal("candidate"))
+				Expect(getCondition(s.Conditions, conditionReady).Status).To(Equal(metav1.ConditionFalse))
+			})
+
+			It("waits for the other environment to terminate and accepts a confirmed sibling delete", func() {
+				m := newTestModel("ml-teardown")
+				m.Spec.ModelName = "ml-v1-teardown" + mlSuffix
+				m.Spec.DeletionPolicy = modelsv1alpha1.DeletionPolicyDelete
+				other := m.DeepCopy()
+				other.Name += "-other"
+				other.Spec.Environment.Name = "other"
+				for _, cr := range []*modelsv1alpha1.BasetenModel{m, other} {
+					Expect(k8sClient.Create(ctx, cr)).To(Succeed())
+					cr.Status.ModelID = testModelID
+					Expect(k8sClient.Status().Update(ctx, cr)).To(Succeed())
+				}
+				mockModelFound()
+				Expect(k8sClient.Delete(ctx, m)).To(Succeed())
+				_, err := reconcileByName(m.Name)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(getModelStatus(m.Name).DeploymentStatus).To(Equal(statusDeleteBlocked))
+				Expect(k8sClient.Delete(ctx, other)).To(Succeed())
+				var deleted string
+				mockClient.DeleteModelFunc = func(_ context.Context, id string) error { deleted = id; return nil }
+				_, err = reconcileByName(m.Name)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(deleted).To(Equal(testModelID))
+				mockClient.DeleteModelFunc = nil
+				mockClient.FindModelIDByNameFunc = func(context.Context, string, string) (string, error) { return "", nil }
+				mockClient.ListEnvironmentsFunc = func(context.Context, string) ([]baseten.Environment, error) {
+					return nil, &baseten.APIError{StatusCode: 404}
+				}
+				_, err = reconcileByName(other.Name)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(errors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Name: other.Name, Namespace: "default"}, other))).To(BeTrue())
+			})
+		})
+
 		Describe("Paused Reconciliation", func() {
 			It("should skip all API calls and return empty result when paused", func() {
 				name := "paused-no-api"
@@ -3486,6 +3917,77 @@ var _ = Describe("BasetenModel Controller", func() {
 				}
 			}
 
+			It("serializes ML environment creation until the first push is visible", func() {
+				reconciler.BasetenProfile = mlProfile
+				first := newTrussConfigModel("ml-bootstrap")
+				first.Spec.ModelName = "ml-v1-bootstrap" + mlSuffix
+				second := first.DeepCopy()
+				second.Name += "-other"
+				second.Spec.Environment.Name = "other"
+				defer cleanupModel(first.Name)
+				defer cleanupModel(second.Name)
+				Expect(k8sClient.Create(ctx, second)).To(Succeed())
+				mockClient.FindModelIDByNameFunc = func(context.Context, string, string) (string, error) {
+					// A second worker arrives before the first has reserved the push.
+					mockClient.FindModelIDByNameFunc = nil
+					result, err := reconcileByName(second.Name)
+					Expect(err).NotTo(HaveOccurred())
+					Expect(result.RequeueAfter).To(BeNumerically(">", 0))
+					return "", nil
+				}
+				var calls atomic.Int32
+				release := make(chan struct{})
+				mockPusher.PushFromConfigFunc = func(context.Context, []byte, []byte, string, string, string, string) (*truss.PushResult, error) {
+					calls.Add(1)
+					<-release
+					return &truss.PushResult{ModelID: testModelID}, nil
+				}
+				_, err := reconcileModel(first)
+				Expect(err).NotTo(HaveOccurred())
+				mockClient.FindModelIDByNameFunc = func(context.Context, string, string) (string, error) { return "", nil }
+				result, err := reconcileByName(second.Name)
+				close(release)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(result.RequeueAfter).To(BeNumerically(">", 0))
+				Expect(getModelStatus(second.Name).DeploymentStatus).To(Equal(statusPending))
+				Expect(getModelStatus(second.Name).TrussPushStatus).To(BeEmpty())
+				Eventually(func() string { return getModelStatus(first.Name).ModelID }).Should(Equal(testModelID))
+				// An eventually consistent name lookup still misses the newly pinned model.
+				_, err = reconcileByName(second.Name)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(getModelStatus(second.Name).TrussPushStatus).To(BeEmpty())
+				mockModelFound()
+				mockClient.FindDeploymentIDByNameFunc = func(context.Context, string, string) (string, string, error) {
+					return testDeploymentID, baseten.DeploymentStatusActive, nil
+				}
+				mockEnvWithSettings(&baseten.Deployment{Name: getModelStatus(first.Name).SourceDeploymentName, Status: baseten.DeploymentStatusActive}, nil)
+				_, err = reconcileByName(second.Name)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(getModelStatus(second.Name).ModelID).To(Equal(testModelID))
+				Expect(calls.Load()).To(Equal(int32(1)))
+			})
+
+			It("ignores callbacks from a replaced CR and rejects an ML push that changes the pinned ID", func() {
+				reconciler.BasetenProfile = mlProfile
+				m := newTrussConfigModel("ml-late-push")
+				m.Spec.ModelName = "ml-v1-late" + mlSuffix
+				defer cleanupModel(m.Name)
+				Expect(k8sClient.Create(ctx, m)).To(Succeed())
+				m.Status.ModelID = testModelID
+				m.Status.TrussPushStatus = statusTrussPushing
+				m.Status.TrussPushTime = ptr(metav1.Now())
+				Expect(k8sClient.Status().Update(ctx, m)).To(Succeed())
+				old := m.DeepCopy()
+				old.UID = "replaced"
+				reconciler.updatePushStatus(old, &truss.PushResult{ModelID: testModelID}, nil)
+				reconciler.updatePushStatus(old, nil, fmt.Errorf("old failure"))
+				Expect(getModelStatus(m.Name).TrussPushStatus).To(Equal(statusTrussPushing))
+				reconciler.updatePushStatus(m, &truss.PushResult{ModelID: "wrong"}, nil)
+				s := getModelStatus(m.Name)
+				Expect(s.ModelID).To(Equal(testModelID))
+				Expect(s.TrussPushStatus).To(Equal(statusTrussPushFailed))
+			})
+
 			It("should preserve BDN sources through Kubernetes admission", func() {
 				name := "truss-bdn-admission"
 				model := newTrussConfigModel(name)
@@ -3511,9 +4013,9 @@ var _ = Describe("BasetenModel Controller", func() {
 					return "", "", nil // Not found — triggers push
 				}
 
-				pushCalled := false
+				var pushCalled atomic.Bool
 				mockPusher.PushFromConfigFunc = func(ctx context.Context, configYAML, setupScript []byte, modelName, team, deploymentName, environment string) (*truss.PushResult, error) {
-					pushCalled = true
+					pushCalled.Store(true)
 					Expect(modelName).To(Equal(testModelName))
 					Expect(deploymentName).To(HavePrefix("depl-"))
 					return &truss.PushResult{ModelID: testModelID, DeploymentID: "new-dep-id"}, nil
@@ -3529,7 +4031,7 @@ var _ = Describe("BasetenModel Controller", func() {
 				Expect(drainEvents()).To(ContainElement(ContainSubstring(EventTrussPushStarted)))
 
 				// Async push runs in background — give it a moment
-				Eventually(func() bool { return pushCalled }, 2*time.Second, 100*time.Millisecond).Should(BeTrue(), "async push should be called")
+				Eventually(pushCalled.Load, 2*time.Second, 100*time.Millisecond).Should(BeTrue(), "async push should be called")
 			})
 
 			// pushedEnvironment reconciles a fresh trussConfig CR whose deployment does not
@@ -3922,15 +4424,15 @@ var _ = Describe("BasetenModel Controller", func() {
 				}
 				mockEnvWithSettings(nil, nil)
 
-				pushCalled := false
+				var pushCalled atomic.Bool
 				mockPusher.PushFromConfigFunc = func(ctx context.Context, configYAML, setupScript []byte, modelName, team, deploymentName, environment string) (*truss.PushResult, error) {
-					pushCalled = true
+					pushCalled.Store(true)
 					return nil, fmt.Errorf("should not be called")
 				}
 
 				_, err := reconcileModel(model)
 				Expect(err).NotTo(HaveOccurred())
-				Expect(pushCalled).To(BeFalse(), "push should be skipped when deployment exists")
+				Expect(pushCalled.Load()).To(BeFalse(), "push should be skipped when deployment exists")
 
 				status := getModelStatus(name)
 				Expect(status.TrussPushStatus).To(Equal(statusTrussPushDone))
@@ -3995,9 +4497,9 @@ var _ = Describe("BasetenModel Controller", func() {
 				}
 				mockEnvWithSettings(nil, nil)
 
-				var capturedSetupScript []byte
+				var capturedSetupScript atomic.Value
 				mockPusher.PushFromConfigFunc = func(ctx context.Context, configYAML, setupScript []byte, modelName, team, deploymentName, environment string) (*truss.PushResult, error) {
-					capturedSetupScript = setupScript
+					capturedSetupScript.Store(string(setupScript))
 					return &truss.PushResult{ModelID: testModelID, DeploymentID: "new-dep"}, nil
 				}
 
@@ -4006,8 +4508,7 @@ var _ = Describe("BasetenModel Controller", func() {
 				Expect(result.RequeueAfter).To(Equal(10*time.Second), "should requeue to check async push result")
 
 				// Async push runs in background — verify setup script was passed
-				Eventually(func() []byte { return capturedSetupScript }, 2*time.Second, 100*time.Millisecond).ShouldNot(BeEmpty())
-				Expect(string(capturedSetupScript)).To(Equal("#!/bin/bash\necho hello"))
+				Eventually(capturedSetupScript.Load, 2*time.Second, 100*time.Millisecond).Should(Equal("#!/bin/bash\necho hello"))
 
 				Expect(drainEvents()).To(ContainElement(ContainSubstring(EventTrussPushStarted)))
 			})
@@ -4058,9 +4559,9 @@ var _ = Describe("BasetenModel Controller", func() {
 					return "", nil
 				}
 
-				pushCalled := false
+				var pushCalled atomic.Bool
 				mockPusher.PushFromConfigFunc = func(ctx context.Context, configYAML, setupScript []byte, modelName, team, deploymentName, environment string) (*truss.PushResult, error) {
-					pushCalled = true
+					pushCalled.Store(true)
 					Expect(modelName).To(Equal(testModelName))
 					return &truss.PushResult{ModelID: "new-model-id", DeploymentID: "new-dep-id"}, nil
 				}
@@ -4069,7 +4570,7 @@ var _ = Describe("BasetenModel Controller", func() {
 				Expect(err).NotTo(HaveOccurred())
 				Expect(result.RequeueAfter).To(Equal(10 * time.Second))
 
-				Eventually(func() bool { return pushCalled }, 2*time.Second, 100*time.Millisecond).Should(BeTrue(), "async push should be called to create model+deployment")
+				Eventually(pushCalled.Load, 2*time.Second, 100*time.Millisecond).Should(BeTrue(), "async push should be called to create model+deployment")
 
 				events := drainEvents()
 				Expect(events).NotTo(ContainElement(ContainSubstring("ModelNotFound")), "should not emit ModelNotFound for trussConfig")
@@ -4087,9 +4588,9 @@ var _ = Describe("BasetenModel Controller", func() {
 				mockClient.FindModelIDByNameFunc = func(ctx context.Context, modelName, team string) (string, error) {
 					return "", nil
 				}
-				pushCalled := false
+				var pushCalled atomic.Bool
 				mockPusher.PushFromConfigFunc = func(ctx context.Context, configYAML, setupScript []byte, modelName, team, deploymentName, environment string) (*truss.PushResult, error) {
-					pushCalled = true
+					pushCalled.Store(true)
 					return &truss.PushResult{ModelID: "new-model-id", DeploymentID: "new-dep-id"}, nil
 				}
 
@@ -4097,7 +4598,7 @@ var _ = Describe("BasetenModel Controller", func() {
 				Expect(err).NotTo(HaveOccurred())
 				Expect(result.RequeueAfter).To(Equal(10*time.Second), "should requeue 10s for push polling")
 
-				Eventually(func() bool { return pushCalled }, 2*time.Second, 100*time.Millisecond).Should(BeTrue(), "first-create should run push regardless of policy")
+				Eventually(pushCalled.Load, 2*time.Second, 100*time.Millisecond).Should(BeTrue(), "first-create should run push regardless of policy")
 
 				status := getModelStatus(name)
 				Expect(status.Message).NotTo(ContainSubstring("blocks recreation"))
@@ -4121,9 +4622,9 @@ var _ = Describe("BasetenModel Controller", func() {
 				mockClient.FindModelIDByNameFunc = func(ctx context.Context, modelName, team string) (string, error) {
 					return "", nil
 				}
-				pushCalled := false
+				var pushCalled atomic.Bool
 				mockPusher.PushFromConfigFunc = func(ctx context.Context, configYAML, setupScript []byte, modelName, team, deploymentName, environment string) (*truss.PushResult, error) {
-					pushCalled = true
+					pushCalled.Store(true)
 					return nil, nil
 				}
 
@@ -4131,7 +4632,7 @@ var _ = Describe("BasetenModel Controller", func() {
 				Expect(err).NotTo(HaveOccurred())
 				Expect(result.RequeueAfter).To(Equal(5*time.Minute), "should requeue 5m while stuck under sole-manager mode")
 
-				Consistently(func() bool { return pushCalled }, 500*time.Millisecond, 100*time.Millisecond).Should(BeFalse(), "truss push must not run for previously-existed model under Delete policy")
+				Consistently(pushCalled.Load, 500*time.Millisecond, 100*time.Millisecond).Should(BeFalse(), "truss push must not run for previously-existed model under Delete policy")
 
 				status := getModelStatus(name)
 				Expect(status.DeploymentStatus).To(Equal(baseten.DeploymentStatusFailed))
@@ -4166,9 +4667,9 @@ var _ = Describe("BasetenModel Controller", func() {
 				mockClient.FindModelIDByNameFunc = func(ctx context.Context, modelName, team string) (string, error) {
 					return "", nil
 				}
-				pushCalled := false
+				var pushCalled atomic.Bool
 				mockPusher.PushFromConfigFunc = func(ctx context.Context, configYAML, setupScript []byte, modelName, team, deploymentName, environment string) (*truss.PushResult, error) {
-					pushCalled = true
+					pushCalled.Store(true)
 					return nil, nil
 				}
 
@@ -4176,7 +4677,7 @@ var _ = Describe("BasetenModel Controller", func() {
 				Expect(err).NotTo(HaveOccurred())
 				Expect(result.RequeueAfter).To(Equal(5*time.Minute), "should requeue 5m while stuck under sole-manager mode")
 
-				Consistently(func() bool { return pushCalled }, 500*time.Millisecond, 100*time.Millisecond).Should(BeFalse(), "truss push must not run for previously-existed model under DeleteWithGuardrails policy")
+				Consistently(pushCalled.Load, 500*time.Millisecond, 100*time.Millisecond).Should(BeFalse(), "truss push must not run for previously-existed model under DeleteWithGuardrails policy")
 
 				status := getModelStatus(name)
 				Expect(status.DeploymentStatus).To(Equal(baseten.DeploymentStatusFailed))
@@ -4203,9 +4704,9 @@ var _ = Describe("BasetenModel Controller", func() {
 				mockClient.FindModelIDByNameFunc = func(ctx context.Context, modelName, team string) (string, error) {
 					return "", nil
 				}
-				pushCalled := false
+				var pushCalled atomic.Bool
 				mockPusher.PushFromConfigFunc = func(ctx context.Context, configYAML, setupScript []byte, modelName, team, deploymentName, environment string) (*truss.PushResult, error) {
-					pushCalled = true
+					pushCalled.Store(true)
 					return &truss.PushResult{ModelID: "new-model-id", DeploymentID: "new-dep-id"}, nil
 				}
 
@@ -4213,7 +4714,7 @@ var _ = Describe("BasetenModel Controller", func() {
 				Expect(err).NotTo(HaveOccurred())
 				Expect(result.RequeueAfter).To(Equal(10*time.Second), "should requeue 10s for push polling")
 
-				Eventually(func() bool { return pushCalled }, 2*time.Second, 100*time.Millisecond).Should(BeTrue(), "first-create should run push regardless of policy")
+				Eventually(pushCalled.Load, 2*time.Second, 100*time.Millisecond).Should(BeTrue(), "first-create should run push regardless of policy")
 
 				status := getModelStatus(name)
 				Expect(status.Message).NotTo(ContainSubstring("blocks recreation"))
@@ -4380,8 +4881,10 @@ var _ = Describe("BasetenModel Controller", func() {
 
 				Expect(k8sClient.Create(ctx, model)).To(Succeed())
 
-				// Directly call updatePushStatus with a modelID
-				reconciler.updatePushStatus(name, "default", statusTrussPushDone, "push-created-model-id")
+				model.Status.TrussPushStatus = statusTrussPushing
+				model.Status.TrussPushTime = ptr(metav1.Now())
+				Expect(k8sClient.Status().Update(ctx, model)).To(Succeed())
+				reconciler.updatePushStatus(model, &truss.PushResult{ModelID: "push-created-model-id"}, nil)
 
 				status := getModelStatus(name)
 				Expect(status.ModelID).To(Equal("push-created-model-id"))

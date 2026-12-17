@@ -313,6 +313,38 @@ spec:
   mode: Observe   # this region only watches; the primary region runs as Reconcile
 ```
 
+### Model ownership
+
+By default the operator manages existing names except the reserved `ml-v1-` prefix.
+For a dedicated ML cluster, set the operator chart's `extraArgs`:
+
+```yaml
+extraArgs:
+  - --baseten-profile=ml-v1
+  - --baseten-observe-only  # secondary only; omit on the writer
+```
+
+The ML profile accepts only `ml-v1-<gateway-slug>-<16 lowercase hex digits>` (83 characters maximum).
+The operator checks the shape; the control plane owns the digest and collision checks.
+Use fresh CRs (`spec.modelName` is immutable). Provision independent Baseten permissions
+via `api.secretName` and `api.secretKey` before enabling the profile; naming is not access control.
+Run one leader-elected writer for first creation. Its sibling checks cover this cluster only,
+so coordinate creation and model-wide deletion across clusters separately. Set `spec.mode: Observe`
+on secondary CRs; `--baseten-observe-only` rejects writers, including destructive finalizers.
+
+For ML, the operator verifies `status.modelID` against the exact name and optional team on
+each reconcile and before destructive finalization. A mismatch keeps the original ID for
+diagnosis and blocks work. Require `Ready=True` with `observedGeneration` matching
+`metadata.generation` and the same nonempty ID across all expected CRs; the ID alone
+does not prove readiness. A candidate is not a ready current deployment.
+
+ML stages Truss builds without an environment. The writer checks the returned model ID
+before promotion. A replacement under the same name can still receive a standalone build.
+The operator holds the finalizer during a reserved push, even if the mode changes.
+Give same-name models in different teams explicit teams on both resources. A missing
+team makes the binding ambiguous. If several siblings terminate together, any
+`DeleteWithGuardrails` policy protects the shared model.
+
 ### Deletion Policy
 
 `spec.deletionPolicy` controls what happens to the upstream Baseten model when the CR is deleted. Only honored in `Reconcile` mode; `Pause` and `Observe` always retain.
