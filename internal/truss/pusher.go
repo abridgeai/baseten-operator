@@ -3,8 +3,10 @@ package truss
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"os"
 
+	"github.com/abridgeai/baseten-operator/internal/auth"
 	truss "github.com/basetenlabs/truss-go"
 )
 
@@ -22,22 +24,46 @@ type PusherInterface interface {
 	PushFromConfig(ctx context.Context, configYAML, setupScript []byte, modelName, team, deploymentName, environment string) (*PushResult, error)
 }
 
+// wifPlaceholderKey satisfies truss-go's non-empty key check; the bearer transport replaces the header.
+const wifPlaceholderKey = "workload-identity"
+
 // Pusher wraps the truss-go SDK for pushing deployments to Baseten.
 type Pusher struct {
-	apiKey string
+	apiKey    string
+	auth      *auth.Auth
+	remoteURL string
 }
 
 var _ PusherInterface = (*Pusher)(nil)
 
-// NewPusher creates a Pusher with the given API key.
-func NewPusher(apiKey string) *Pusher {
-	return &Pusher{apiKey: apiKey}
+// NewPusher creates a Pusher that authenticates with the given Baseten auth.
+func NewPusher(a *auth.Auth) *Pusher {
+	return &Pusher{apiKey: a.APIKey, auth: a, remoteURL: truss.DefaultBaseURL}
+}
+
+func (p *Pusher) clientOptions() ([]truss.ClientOption, error) {
+	if p.auth.WorkloadIdentity() {
+		rt, err := p.auth.Transport(http.DefaultTransport, p.remoteURL)
+		if err != nil {
+			return nil, err
+		}
+		return []truss.ClientOption{
+			truss.WithAPIKey(wifPlaceholderKey),
+			truss.WithBaseURL(p.remoteURL),
+			truss.WithHTTPClient(&http.Client{Timeout: truss.DefaultTimeout, Transport: rt}),
+		}, nil
+	}
+	return []truss.ClientOption{truss.WithAPIKey(p.apiKey)}, nil
 }
 
 // Push creates a deployment by pushing a truss directory to Baseten.
 // The truss directory must contain a config.yaml and optionally a data/ directory.
 func (p *Pusher) Push(ctx context.Context, trussDir, modelName, team, deploymentName, environment string) (*PushResult, error) {
-	client := truss.NewClient(truss.WithAPIKey(p.apiKey))
+	opts, err := p.clientOptions()
+	if err != nil {
+		return nil, err
+	}
+	client := truss.NewClient(opts...)
 
 	result, err := client.Push(ctx, trussDir, modelName, pushOptions(deploymentName, team, environment)...)
 	if err != nil {

@@ -40,6 +40,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	modelsv1alpha1 "github.com/abridgeai/baseten-operator/api/v1alpha1"
+	"github.com/abridgeai/baseten-operator/internal/auth"
 	"github.com/abridgeai/baseten-operator/internal/baseten"
 	"github.com/abridgeai/baseten-operator/internal/controller"
 	"github.com/abridgeai/baseten-operator/internal/truss"
@@ -178,14 +179,18 @@ func main() {
 	}
 
 	// Initialize Baseten client
-	basetenClient, err := baseten.NewClient()
+	basetenAuth, err := auth.FromEnv()
+	if err != nil {
+		setupLog.Error(err, "unable to configure Baseten auth")
+		os.Exit(1)
+	}
+	basetenClient, err := baseten.NewClient(basetenAuth)
 	if err != nil {
 		setupLog.Error(err, "unable to create Baseten client")
 		os.Exit(1)
 	}
 
-	// Initialize Truss pusher (uses same API key as Baseten client)
-	trussPusher := truss.NewPusher(os.Getenv("BASETEN_API_KEY"))
+	trussPusher := truss.NewPusher(basetenAuth)
 
 	if err := (&controller.BasetenModelReconciler{
 		Client:                  mgr.GetClient(),

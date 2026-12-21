@@ -11,6 +11,8 @@ import (
 	"testing"
 
 	modelsv1alpha1 "github.com/abridgeai/baseten-operator/api/v1alpha1"
+	"github.com/abridgeai/baseten-operator/internal/auth"
+	bclient "github.com/basetenlabs/baseten-go/client"
 	managementapi "github.com/basetenlabs/baseten-go/client/managementapi"
 )
 
@@ -282,10 +284,9 @@ func TestHasAutoscalingDrift(t *testing.T) {
 }
 
 func TestNewClient(t *testing.T) {
-	t.Run("success", func(t *testing.T) {
-		t.Setenv("BASETEN_API_KEY", "test-api-key")
+	t.Run("api key", func(t *testing.T) {
 		t.Setenv("BASETEN_API_BASE_URL", "")
-		client, err := NewClient()
+		client, err := NewClient(&auth.Auth{APIKey: "test-api-key"})
 		if err != nil {
 			t.Fatalf("NewClient() error = %v", err)
 		}
@@ -298,9 +299,8 @@ func TestNewClient(t *testing.T) {
 	})
 
 	t.Run("base url override used verbatim", func(t *testing.T) {
-		t.Setenv("BASETEN_API_KEY", "test-api-key")
 		t.Setenv("BASETEN_API_BASE_URL", "https://example.com")
-		client, err := NewClient()
+		client, err := NewClient(&auth.Auth{APIKey: "test-api-key"})
 		if err != nil {
 			t.Fatalf("NewClient() error = %v", err)
 		}
@@ -309,13 +309,81 @@ func TestNewClient(t *testing.T) {
 		}
 	})
 
-	t.Run("missing env var", func(t *testing.T) {
-		t.Setenv("BASETEN_API_KEY", "")
-		_, err := NewClient()
-		if err == nil {
-			t.Fatal("NewClient() expected error, got nil")
+	t.Run("workload identity sets no static authorization header", func(t *testing.T) {
+		t.Setenv("BASETEN_API_BASE_URL", "")
+		client, err := NewClient(&auth.Auth{Credentials: staticCreds("wif-token")})
+		if err != nil {
+			t.Fatalf("NewClient() error = %v", err)
+		}
+		if got := client.api.Headers.Get("Authorization"); got != "" {
+			t.Errorf("static Authorization header = %q, want empty", got)
 		}
 	})
+
+	t.Run("workload identity rejects a non-https base url", func(t *testing.T) {
+		t.Setenv("BASETEN_API_BASE_URL", "http://example.com")
+		if _, err := NewClient(&auth.Auth{Credentials: staticCreds("wif-token")}); err == nil {
+			t.Error("expected error")
+		}
+	})
+}
+
+func TestNewClientWorkloadIdentityDropsARefusedToken(t *testing.T) {
+	var hits int
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		if hits == 1 {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="baseten", error="invalid_token"`)
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"environments":[]}`))
+	}))
+	defer srv.Close()
+	creds := &refusalRecordingCreds{}
+	client, err := newClient(&auth.Auth{Credentials: creds}, srv.URL, srv.Client().Transport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = client.ListEnvironments(context.Background(), "model1")
+	_, _ = client.ListEnvironments(context.Background(), "model1")
+	if hits != 2 {
+		t.Errorf("server saw %d requests, want 2 (no resend)", hits)
+	}
+	if len(creds.refused) != 2 || creds.refused[0] != "" || creds.refused[1] != "tok-1" {
+		t.Errorf("RefusedToken per call = %q, want [\"\" \"tok-1\"]", creds.refused)
+	}
+}
+
+func TestNewClientWorkloadIdentityDoesNotFollowRedirects(t *testing.T) {
+	var paths []string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		http.Redirect(w, r, "/followed", http.StatusFound)
+	}))
+	defer srv.Close()
+	client, err := newClient(&auth.Auth{Credentials: staticCreds("wif-token")}, srv.URL, srv.Client().Transport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = client.ListEnvironments(context.Background(), "model1")
+	if len(paths) != 1 {
+		t.Errorf("server saw %q, want only the first request", paths)
+	}
+}
+
+type refusalRecordingCreds struct{ refused []string }
+
+func (r *refusalRecordingCreds) AccessToken(_ context.Context, opts bclient.AccessTokenOptions) (bclient.AccessToken, error) {
+	r.refused = append(r.refused, opts.RefusedToken)
+	return bclient.AccessToken{Token: fmt.Sprintf("tok-%d", len(r.refused))}, nil
+}
+
+type staticCreds string
+
+func (s staticCreds) AccessToken(context.Context, bclient.AccessTokenOptions) (bclient.AccessToken, error) {
+	return bclient.AccessToken{Token: string(s)}, nil
 }
 
 func TestToUpdateAutoscalingSettings(t *testing.T) {

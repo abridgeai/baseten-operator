@@ -36,11 +36,18 @@ spec:
         command:
         - /baseten-operator
         env:
+        {{- if .Values.workloadIdentity.enabled }}
+        - name: BASETEN_WORKLOAD_IDENTITY_TRUST_RULE_ID
+          value: {{ required "workloadIdentity.trustRuleId is required when workloadIdentity.enabled" .Values.workloadIdentity.trustRuleId | quote }}
+        - name: BASETEN_WORKLOAD_IDENTITY_TOKEN_FILE
+          value: /var/run/secrets/baseten/token
+        {{- else }}
         - name: BASETEN_API_KEY
           valueFrom:
             secretKeyRef:
               key: {{ .Values.api.secretKey }}
               name: {{ .Values.api.secretName }}
+        {{- end }}
         image: {{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}
         imagePullPolicy: {{ .Values.image.pullPolicy }}
         livenessProbe:
@@ -56,6 +63,11 @@ spec:
         volumeMounts:
         - mountPath: /tmp
           name: tmp
+        {{- if .Values.workloadIdentity.enabled }}
+        - mountPath: /var/run/secrets/baseten
+          name: baseten-token
+          readOnly: true
+        {{- end }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 6 }}
@@ -82,3 +94,12 @@ spec:
       volumes:
       - emptyDir: {}
         name: tmp
+      {{- if .Values.workloadIdentity.enabled }}
+      - name: baseten-token
+        projected:
+          sources:
+          - serviceAccountToken:
+              audience: {{ .Values.workloadIdentity.audience | quote }}
+              expirationSeconds: {{ .Values.workloadIdentity.expirationSeconds }}
+              path: token
+      {{- end }}

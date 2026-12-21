@@ -9,6 +9,8 @@ Tail the logs:
 Create a BasetenModel:
   kubectl apply -f https://raw.githubusercontent.com/abridgeai/baseten-operator/{{ .Chart.AppVersion }}/config/samples/models_v1alpha1_basetenmodel.yaml
 
+{{- if not .Values.workloadIdentity.enabled }}
 Before the operator can reconcile, create the API key secret it reads on startup:
   kubectl -n {{ include "baseten-operator.namespace" . }} create secret generic {{ .Values.api.secretName }} \
     --from-literal={{ .Values.api.secretKey }}='<YOUR_BASETEN_API_KEY>'
+{{- end }}
