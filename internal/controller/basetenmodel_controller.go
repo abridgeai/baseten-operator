@@ -1138,12 +1138,10 @@ func observeDriftSuffix(model *modelsv1alpha1.BasetenModel, env *baseten.Environ
 	return fmt.Sprintf(" | drift: %s; awaiting reconciliation", strings.Join(changes, ", "))
 }
 
-// baselineAutoscalingDrift skips baseline comparison while a spec-managed schedule window is applied so the
-// operator never fights a schedule, in case the API reports applied settings as the baseline.
+// baselineAutoscalingDrift compares the spec with the environment's own settings, also while a schedule window is
+// applied: Baseten reports the applied window apart from them (autoscaling_schedules.applied_state), and a schedule
+// field left unset inherits them, so holding them back kept a spec change out of the active window.
 func baselineAutoscalingDrift(model *modelsv1alpha1.BasetenModel, env *baseten.Environment) (bool, []string) {
-	if model.Spec.Environment.AutoscalingSchedule != nil && baseten.ScheduleActive(env) {
-		return false, nil
-	}
 	return baseten.HasAutoscalingDrift(model.Spec.Environment.Autoscaling, env.AutoscalingSettings)
 }
 

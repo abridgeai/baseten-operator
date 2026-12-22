@@ -312,8 +312,9 @@ func TestGetEnvironmentDecodesSchedules(t *testing.T) {
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if !ScheduleActive(env) {
-			t.Error("expected schedule to be active")
+		if applied := env.AutoscalingSchedules.AppliedState; applied == nil || applied.ScheduleID == nil ||
+			*applied.ScheduleID != env.AutoscalingSchedules.Schedules[0].ID {
+			t.Errorf("expected the applied schedule to be decoded, got %+v", applied)
 		}
 		if got := env.AutoscalingSchedules.Schedules[0]; got.ID != "sched-1" || *got.StartHour != 22 || got.Weekdays[0] != "MONDAY" || got.AutoscalingSettings.MaxReplica != 10 {
 			t.Errorf("unexpected decoded recurring schedule: %+v", got)
