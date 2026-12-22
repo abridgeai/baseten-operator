@@ -1907,7 +1907,7 @@ var _ = Describe("BasetenModel Controller", func() {
 				Expect(result.RequeueAfter).To(Equal(5 * time.Minute))
 			})
 
-			It("should not patch baseline autoscaling while a managed schedule is applied", func() {
+			It("should patch baseline autoscaling while a managed schedule is applied", func() {
 				name := "sched-active-baseline"
 				model := newScheduleModel(name)
 				model.Spec.Environment.AutoscalingSchedule.Timezone = nil
@@ -1925,12 +1925,18 @@ var _ = Describe("BasetenModel Controller", func() {
 						},
 					}, nil
 				}
-				failSettingsUpdate()
 				failScheduleUpdate()
+				var gotAutoscaling *modelsv1alpha1.AutoscalingConfig
+				mockClient.UpdateEnvironmentSettingsFunc = func(ctx context.Context, modelID, envName string, a *modelsv1alpha1.AutoscalingConfig, p *modelsv1alpha1.PromotionSettingsConfig) error {
+					gotAutoscaling = a
+					return nil
+				}
 
 				result, err := reconcileModel(model)
 				Expect(err).NotTo(HaveOccurred())
-				Expect(result.RequeueAfter).To(Equal(5 * time.Minute))
+				Expect(result.RequeueAfter).To(Equal(10 * time.Second))
+				Expect(gotAutoscaling).To(Equal(model.Spec.Environment.Autoscaling))
+				Expect(drainEvents()).To(ContainElement(ContainSubstring("AutoscalingUpdated")))
 			})
 
 			It("should still correct baseline drift during an unmanaged schedule when the field is absent", func() {
