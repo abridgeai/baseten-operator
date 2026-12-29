@@ -95,7 +95,8 @@ func diffSchedules(spec *modelsv1alpha1.AutoscalingScheduleConfig, observed *Aut
 		observed = &AutoscalingSchedules{}
 	}
 
-	if spec.Timezone != nil && *spec.Timezone != derefString(observed.Timezone) {
+	// Baseten reports no timezone for an environment without schedules, so an empty spec never matches it.
+	if len(spec.Schedules) > 0 && spec.Timezone != nil && *spec.Timezone != derefString(observed.Timezone) {
 		d.changes = append(d.changes, fmt.Sprintf("scheduleTimezone %s→%s", derefString(observed.Timezone), *spec.Timezone))
 	}
 
