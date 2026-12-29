@@ -54,12 +54,6 @@ type ScheduleAutoscalingSettings struct {
 	MaxScaleDownRate            *int32 `json:"max_scale_down_rate"`
 }
 
-// ScheduleActive reports whether a schedule window is currently applied to the environment.
-func ScheduleActive(env *Environment) bool {
-	return env != nil && env.AutoscalingSchedules != nil && env.AutoscalingSchedules.AppliedState != nil &&
-		env.AutoscalingSchedules.AppliedState.ScheduleID != nil
-}
-
 // HasScheduleDrift compares the spec schedule collection with the environment's and returns drift details.
 // A nil spec means schedules are unmanaged and never drift.
 func HasScheduleDrift(spec *modelsv1alpha1.AutoscalingScheduleConfig, observed *AutoscalingSchedules) (bool, []string) {
