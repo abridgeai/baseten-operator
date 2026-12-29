@@ -138,9 +138,15 @@ func TestHasScheduleDrift(t *testing.T) {
 		},
 		{
 			"timezone change",
-			&modelsv1alpha1.AutoscalingScheduleConfig{Timezone: ptr("America/New_York")},
-			&AutoscalingSchedules{Timezone: ptr("UTC")},
+			&modelsv1alpha1.AutoscalingScheduleConfig{Timezone: ptr("America/New_York"), Schedules: []modelsv1alpha1.AutoscalingSchedule{specOvernight()}},
+			&AutoscalingSchedules{Timezone: ptr("UTC"), Schedules: []AutoscalingSchedule{observedOvernight()}},
 			[]string{"scheduleTimezone UTC→America/New_York"},
+		},
+		{
+			"no timezone drift once every schedule is deleted",
+			&modelsv1alpha1.AutoscalingScheduleConfig{Timezone: ptr("America/New_York"), Schedules: []modelsv1alpha1.AutoscalingSchedule{}},
+			&AutoscalingSchedules{},
+			nil,
 		},
 		{
 			"nil spec timezone keeps current",
